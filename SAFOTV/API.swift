@@ -165,8 +165,9 @@ final class API: ObservableObject {
         while v.hasPrefix(".") { v.removeFirst() }
         return (v.isEmpty || v == "null") ? "mp4" : v
     }
-    /// Live uses raw MPEG-TS .ts (VLCKit decodes it; AVPlayer/HLS gave
-    /// audio-only on these streams). Player falls back to .m3u8 on error.
+    /// Live URL is raw MPEG-TS .ts for the VLC engine. The hybrid player
+    /// first tries Apple's AVPlayerViewController on the .m3u8 rendition
+    /// and falls back to VLC/.ts if AVPlayer fails or is audio-only.
     func playURL(_ type: Int, _ o: Item) -> URL? {
         let u = enc(user), p = enc(pass)
         switch type {

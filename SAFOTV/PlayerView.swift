@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import AVKit
 import MobileVLCKit
 
 // MARK: - VLC engine
@@ -339,7 +340,8 @@ struct GestureOverlay: UIViewRepresentable {
 
 // MARK: - Player screen
 
-struct PlayerView: View {
+struct VLCPlayerView: View {
+    var onSwitchToAV: (() -> Void)? = nil
     @EnvironmentObject var api: API
     @Environment(\.dismiss) var dismiss
     let url: URL
@@ -479,11 +481,7 @@ struct PlayerView: View {
         .onChange(of: ctl.playing) { _ in scheduleHide() }
     }
 
-    private var m3u8Fallback: URL? {
-        var s = url.absoluteString
-        if s.hasSuffix(".ts") { s = String(s.dropLast(3)) + ".m3u8" }
-        return URL(string: s)
-    }
+    private var m3u8Fallback: URL? { PlayerView.replacingExtension(of: url, with: "m3u8") }
 
     @ViewBuilder
     private func controls(landscape: Bool) -> some View {
@@ -493,6 +491,9 @@ struct PlayerView: View {
                 Button("› رجوع") { dismiss() }
                 Text(title).lineLimit(1).bold()
                 Spacer()
+                if let onSwitchToAV {
+                    Button("مشغل آبل") { onSwitchToAV() }
+                }
                 Button(aspectName) {
                     aspect = (aspect + 1) % 3
                     showIndicator(aspectName)
@@ -568,5 +569,257 @@ struct PlayerView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .foregroundColor(.white)
+    }
+}
+
+// MARK: - Hybrid player: Apple's official player first, VLC fallback
+//
+// Safo's call: use AVPlayerViewController (native controls; Apple handles
+// rotation/fullscreen/seek) wherever AVPlayer can decode, and keep VLCKit
+// only for what AVPlayer cannot: MKV/AVI/etc., AC3/DTS audio inside mp4,
+// and live streams whose HLS rendition is audio-only in AVPlayer (the
+// original live bug -- likely a video codec AVPlayer rejects, e.g. MPEG-2
+// or an unsupported HEVC profile in the TS segments; we cannot inspect the
+// provider's segments without his credentials, so detection is runtime).
+//
+// Routing:
+//   live  -> AVPlayer on .m3u8; on failure/no-video-track/audio-only
+//            detection, automatic switch to VLC on raw .ts.
+//   mp4/m4v/mov/m3u8 VOD -> AVPlayer; on failure (e.g. AC3/DTS), VLC.
+//   other containers -> VLC directly.
+// Manual switch buttons both ways in case detection misses a case.
+
+struct AVPlayerScreen: UIViewControllerRepresentable {
+    let url: URL
+    let live: Bool
+    var onFailure: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onFailure: onFailure) }
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let asset = AVURLAsset(url: url, options: [
+            "AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": "IPTVSmartersPlayer"]
+        ])
+        let item = AVPlayerItem(asset: asset)
+        if live {
+            item.preferredForwardBufferDuration = 2
+        }
+        let player = AVPlayer(playerItem: item)
+        player.automaticallyWaitsToMinimizeStalling = !live
+        let vc = AVPlayerViewController()
+        vc.player = player
+        vc.delegate = context.coordinator
+        vc.showsPlaybackControls = true
+        vc.videoGravity = .resizeAspect
+        vc.allowsPictureInPicturePlayback = true
+        // Native fullscreen: Apple owns rotation, seek bar, skip buttons.
+        vc.entersFullScreenWhenPlaybackBegins = true
+        vc.exitsFullScreenWhenPlaybackEnds = false
+        context.coordinator.viewController = vc
+        context.coordinator.attach(player: player, item: item, live: live)
+        player.play()
+        return vc
+    }
+
+    func updateUIViewController(_ vc: AVPlayerViewController, context: Context) {
+        context.coordinator.onFailure = onFailure
+    }
+
+    static func dismantleUIViewController(_ vc: AVPlayerViewController,
+                                          coordinator: Coordinator) {
+        coordinator.detach()
+        vc.player?.pause()
+        vc.player = nil
+    }
+
+    final class Coordinator: NSObject, AVPlayerViewControllerDelegate {
+        var onFailure: () -> Void
+        private var fired = false
+        private var observations: [NSKeyValueObservation] = []
+        private var timeObserver: Any?
+        private weak var player: AVPlayer?
+        private var startedAt = Date()
+        private var sawVideo = false
+        weak var viewController: AVPlayerViewController?
+        private var isFullScreen = false
+        private var pendingFailure = false
+
+        func playerViewController(_ playerViewController: AVPlayerViewController,
+                                  willBeginFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator) {
+            isFullScreen = true
+        }
+        func playerViewController(_ playerViewController: AVPlayerViewController,
+                                  didEndFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator) {
+            isFullScreen = false
+            if pendingFailure {
+                pendingFailure = false
+                onFailure()
+            }
+        }
+
+        init(onFailure: @escaping () -> Void) { self.onFailure = onFailure }
+
+        func attach(player: AVPlayer, item: AVPlayerItem, live: Bool) {
+            self.player = player
+            startedAt = Date()
+            observations.append(item.observe(\.status, options: [.new]) { [weak self] item, _ in
+                guard let self else { return }
+                if item.status == .failed { self.fire() }
+                if item.status == .readyToPlay {
+                    // Definitive audio-only: tracks loaded, none is video.
+                    let asset = item.asset
+                    asset.loadValuesAsynchronously(forKeys: ["tracks"]) {
+                        DispatchQueue.main.async {
+                            var error: NSError?
+                            guard asset.statusOfValue(forKey: "tracks", error: &error) == .loaded
+                            else { return }  // not loaded yet: watchdog decides
+                            if asset.tracks(withMediaType: .video).isEmpty {
+                                self.fire()  // loaded, definitively audio-only
+                            }
+                        }
+                    }
+                }
+            })
+            observations.append(player.observe(\.currentItem, options: [.new]) { [weak self] player, _ in
+                if player.currentItem == nil { self?.fire() }
+            })
+            // Audio-only / stall watchdog: if time advances for a while
+            // but no picture ever appears, or nothing starts at all,
+            // hand over to VLC instead of leaving safo with sound only.
+            timeObserver = player.addPeriodicTimeObserver(
+                forInterval: CMTime(seconds: 1, preferredTimescale: 1),
+                queue: .main) { [weak self] time in
+                guard let self, !self.fired, let player = self.player else { return }
+                if player.currentItem?.presentationSize != .zero,
+                   player.currentItem?.presentationSize != nil {
+                    self.sawVideo = true
+                    return
+                }
+                let elapsed = Date().timeIntervalSince(self.startedAt)
+                let playing = player.rate > 0 && time.seconds > 5
+                if playing && elapsed > 12 && !self.sawVideo {
+                    self.fire()          // sound but no picture
+                } else if elapsed > 30 && time.seconds < 1 {
+                    self.fire()          // never started
+                }
+            }
+        }
+
+        func detach() {
+            observations.forEach { $0.invalidate() }
+            observations = []
+            if let timeObserver, let player {
+                player.removeTimeObserver(timeObserver)
+            }
+            timeObserver = nil
+        }
+
+        private func fire() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.fired else { return }
+                self.fired = true
+                if self.isFullScreen {
+                    // Removing the representable mid-fullscreen races the
+                    // system presentation. Exit fullscreen first; the
+                    // delegate callback then performs the switch. If the
+                    // dismiss is ignored, switch when safo exits manually.
+                    self.pendingFailure = true
+                    self.viewController?.dismiss(animated: true)
+                } else {
+                    self.onFailure()
+                }
+            }
+        }
+    }
+}
+
+struct PlayerView: View {
+    @Environment(\.dismiss) var dismiss
+    let url: URL
+    let title: String
+    let live: Bool
+
+    private enum Engine { case apple, vlc }
+
+    /// Swap path extension preserving any query/fragment.
+    static func replacingExtension(of url: URL, with ext: String) -> URL? {
+        guard var c = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        c.path = (c.path as NSString).deletingPathExtension + "." + ext
+        return c.url
+    }
+    @State private var engine: Engine
+    @State private var autoSwitched = false
+
+    /// URL AVPlayer can attempt, or nil if the container is VLC-only.
+    private var appleURL: URL? {
+        if live {
+            return PlayerView.replacingExtension(of: url, with: "m3u8")
+        }
+        let ext = url.pathExtension.lowercased()
+        return ["mp4", "m4v", "mov", "m3u8"].contains(ext) ? url : nil
+    }
+
+    init(url: URL, title: String, live: Bool) {
+        self.url = url
+        self.title = title
+        self.live = live
+        let ext = url.pathExtension.lowercased()
+        let appleFirst = live || ["mp4", "m4v", "mov", "m3u8"].contains(ext)
+        _engine = State(initialValue: appleFirst ? .apple : .vlc)
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if engine == .apple, let appleURL {
+                AVPlayerScreen(url: appleURL, live: live) {
+                    autoSwitched = true
+                    engine = .vlc
+                }
+                .ignoresSafeArea()
+                // Minimal overlay; native controls do the rest. In native
+                // fullscreen this overlay is gone and Apple's own done
+                // button returns here.
+                VStack {
+                    HStack(spacing: 14) {
+                        Button("› رجوع") { dismiss() }
+                        Text(title).lineLimit(1).bold()
+                        Spacer()
+                        Button("مشغل بديل VLC") { engine = .vlc }
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 12)
+                    .padding(.bottom, 10)
+                    .background(LinearGradient(colors: [.black.opacity(0.7), .clear],
+                                               startPoint: .top, endPoint: .bottom))
+                    Spacer()
+                }
+            } else {
+                VLCPlayerView(
+                    onSwitchToAV: appleURL == nil ? nil : { engine = .apple },
+                    url: live ? (PlayerView.replacingExtension(of: url, with: "ts") ?? url) : url,
+                    title: title, live: live)
+                if autoSwitched {
+                    VStack {
+                        Text("مشغل آبل ما قدر يشغّلها، بدّلنا لـVLC تلقائيًا")
+                            .font(.footnote).foregroundColor(.yellow)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(Color.black.opacity(0.65))
+                            .cornerRadius(10)
+                            .padding(.top, 54)
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
+        }
+        .statusBarHidden(true)
+        .navigationBarBackButtonHidden(true)
+        .toolbar(.hidden, for: .navigationBar)
+        .onAppear {
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setActive(true)
+        }
     }
 }
