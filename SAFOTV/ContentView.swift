@@ -69,7 +69,7 @@ struct ContentView: View {
             }
         }
         .task {
-            if !api.user.isEmpty && !api.pass.isEmpty {
+            if !api.server.isEmpty && !api.user.isEmpty && !api.pass.isEmpty {
                 try? await api.auth()
             }
             checking = false
@@ -79,6 +79,7 @@ struct ContentView: View {
 
 struct LoginView: View {
     @EnvironmentObject var api: API
+    @State private var server = ""
     @State private var user = ""
     @State private var pass = ""
     @State private var error: String?
@@ -89,6 +90,10 @@ struct LoginView: View {
             Text("SAFO TV").font(.system(size: 40, weight: .bold)).tracking(3).foregroundColor(gold)
             Text("honey").foregroundColor(gold.opacity(0.85))
             if let error { Text(error).foregroundColor(.red.opacity(0.9)).multilineTextAlignment(.center) }
+            TextField("السيرفر (مثال: http://host)", text: $server)
+                .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                .padding().background(Color.black.opacity(0.6)).cornerRadius(16)
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(gold.opacity(0.6)))
             TextField("اسم المستخدم", text: $user)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
                 .padding().background(Color.black.opacity(0.6)).cornerRadius(16)
@@ -99,6 +104,7 @@ struct LoginView: View {
             Button {
                 Task {
                     busy = true; error = nil
+                    api.server = API.normServer(server)
                     api.user = user.trimmingCharacters(in: .whitespaces)
                     api.pass = pass
                     do { try await api.auth(); api.save() }
@@ -118,7 +124,7 @@ struct LoginView: View {
             Spacer()
         }
         .padding(.horizontal, 22)
-        .onAppear { user = api.user }
+        .onAppear { server = api.server; user = api.user }
     }
 }
 

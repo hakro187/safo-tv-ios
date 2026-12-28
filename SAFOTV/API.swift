@@ -25,7 +25,6 @@ struct Category: Identifiable, Hashable {
 @MainActor
 final class API: ObservableObject {
     static let shared = API()
-    static let defaultServer = "http://674.info-674.workers.dev"
     @Published var server: String
     @Published var user: String
     @Published var pass: String
@@ -34,8 +33,7 @@ final class API: ObservableObject {
 
     private init() {
         let d = UserDefaults.standard
-        server = d.string(forKey: "server") ?? API.defaultServer
-        if server.isEmpty { server = API.defaultServer }
+        server = d.string(forKey: "server") ?? ""
         user = d.string(forKey: "user") ?? ""
         pass = d.string(forKey: "pass") ?? ""
     }
