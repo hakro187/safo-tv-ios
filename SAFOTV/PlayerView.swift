@@ -18,6 +18,12 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var triedFallback = false
     private var primaryURL: URL?
     private var isStopping = false
+    // Buffering-spinner truth source: actual time advancement. VLCKit keeps
+    // reporting .buffering (and may never re-report .playing) while frames
+    // are already on screen, so state alone leaves the spinner stuck.
+    private var lastTimeMs: Double = -1
+    private var lastAdvanceAt = Date.distantPast
+    private var stallTimer: Timer?
 
     override init() {
         super.init()
@@ -35,6 +41,9 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private func load(_ url: URL) {
         failed = false
         buffering = true
+        lastTimeMs = -1
+        lastAdvanceAt = Date()
+        startStallTimer()
         let media = VLCMedia(url: url)
         media.addOptions([
             "http-user-agent": "IPTVSmartersPlayer",
@@ -77,6 +86,8 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         // live fallback and restarting playback after dismissal.
         isStopping = true
         fallbackURL = nil
+        stallTimer?.invalidate()
+        stallTimer = nil
         player.stop()
         player.drawable = nil
     }
@@ -93,7 +104,11 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 self.playing = false
                 self.buffering = false
             case .opening, .buffering:
-                self.buffering = true
+                // Only show the spinner if playback time is not advancing;
+                // VLCKit reports .buffering during normal playback too.
+                if Date().timeIntervalSince(self.lastAdvanceAt) > 1.5 {
+                    self.buffering = true
+                }
             case .error, .stopped, .ended:
                 self.playing = false
                 self.buffering = false
@@ -123,6 +138,31 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             duration = Double(len) / 1000
         }
         playing = player.isPlaying
+        if ms > lastTimeMs + 100 || ms < lastTimeMs - 1000 {
+            // Advanced, or seeked backwards: either way playback is alive.
+            lastTimeMs = ms
+            lastAdvanceAt = Date()
+            if buffering { buffering = false }
+        }
+    }
+
+    /// Shows the spinner only on a genuine stall (time frozen >2.5s while
+    /// supposedly playing); hides it as soon as time advances again.
+    private func startStallTimer() {
+        stallTimer?.invalidate()
+        stallTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self, !self.isStopping, !self.failed else { return }
+            if !self.player.isPlaying {
+                // Intentional pause never shows a spinner; initial opening
+                // (state .opening/.buffering, not yet playing) still does.
+                if self.player.state == .paused && self.buffering {
+                    self.buffering = false
+                }
+                return
+            }
+            let stalled = Date().timeIntervalSince(self.lastAdvanceAt) > 2.5
+            if stalled != self.buffering { self.buffering = stalled }
+        }
     }
 }
 
@@ -133,12 +173,15 @@ final class VideoContainerView: UIView {
     weak var player: VLCMediaPlayer?
     var aspectMode = 0 { didSet { setNeedsLayout() } } // 0 fit, 1 fill, 2 stretch
     private var appliedRatio: String?
+    private var lastBoundsSize: CGSize = .zero
+    private var drawableResetWork: DispatchWorkItem?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .black
         clipsToBounds = true
         videoView.backgroundColor = .black
+        videoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         addSubview(videoView)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -166,6 +209,47 @@ final class VideoContainerView: UIView {
             videoView.frame = b
             applyRatio(nil)
         }
+        // libVLC's vout keeps the drawable size from creation; on rotation
+        // the picture freezes (audio continues) unless the drawable is
+        // re-attached at the new bounds. Debounce so it fires once the
+        // rotation animation settles, not on every layout pass.
+        if b.size != lastBoundsSize {
+            let firstLayout = lastBoundsSize == .zero
+            lastBoundsSize = b.size
+            if !firstLayout { scheduleDrawableReset() }
+        }
+        // Keep VLC's own subview glued to videoView whatever it installed.
+        for sub in videoView.subviews {
+            sub.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            if sub.frame != videoView.bounds { sub.frame = videoView.bounds }
+        }
+    }
+
+    private func scheduleDrawableReset() {
+        drawableResetWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let player = self.player, self.window != nil,
+                  player.media != nil else { return }
+            self.videoView.frame = self.boundsForAspect()
+            // Detach and reattach across a run-loop turn so libVLC tears
+            // down and recreates its vout at the new size.
+            player.drawable = nil
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let player = self.player, self.window != nil,
+                      player.media != nil else { return }
+                player.drawable = self.videoView
+                player.scaleFactor = 0
+            }
+        }
+        drawableResetWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    private func boundsForAspect() -> CGRect {
+        // Re-run the same sizing layoutSubviews applies.
+        setNeedsLayout()
+        layoutIfNeeded()
+        return videoView.frame
     }
 
     private func applyRatio(_ ratio: String?) {
@@ -191,8 +275,10 @@ struct VideoSurface: UIViewRepresentable {
         return v
     }
     func updateUIView(_ v: VideoContainerView, context: Context) {
+        v.player = controller.player
         v.aspectMode = aspectMode
         v.setNeedsLayout()
+        v.layoutIfNeeded()
     }
 }
 
@@ -311,11 +397,17 @@ struct PlayerView: View {
     }
 
     var body: some View {
+        // Only the video/gesture layers ignore the safe area. The controls
+        // live INSIDE it: previously the whole GeometryReader ignored the
+        // safe area inside a NavigationStack, so the stack overflowed the
+        // screen symmetrically (top bar above, seek bar below) and
+        // geo.safeAreaInsets read as zero.
         GeometryReader { geo in
             let landscape = geo.size.width > geo.size.height
             ZStack {
-                Color.black
+                Color.black.ignoresSafeArea()
                 VideoSurface(controller: ctl, aspectMode: aspect)
+                    .ignoresSafeArea()
                 GestureOverlay(
                     onSingleTap: { controlsVisible ? (controlsVisible = false) : showControls() },
                     onDoubleTapLeft: { ctl.seekBy(-10); showIndicator("⏪ 10"); showControls() },
@@ -325,8 +417,10 @@ struct PlayerView: View {
                         else { ctl.setRate(1); showIndicator("1x") }
                     }
                 )
+                .ignoresSafeArea()
                 if ctl.buffering && !ctl.failed {
                     ProgressView().tint(.yellow).scaleEffect(1.6)
+                        .allowsHitTesting(false)
                 }
                 if !indicator.isEmpty {
                     Text(indicator).font(.system(size: 40, weight: .bold))
@@ -334,7 +428,7 @@ struct PlayerView: View {
                         .allowsHitTesting(false)
                 }
                 if controlsVisible {
-                    controls(landscape: landscape, insets: geo.safeAreaInsets)
+                    controls(landscape: landscape)
                 }
                 if ctl.failed {
                     VStack(spacing: 12) {
@@ -351,8 +445,10 @@ struct PlayerView: View {
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            // Rotation: bring the controls back so they are never "gone"
+            // in landscape (auto-hide had already fired in portrait).
+            .onChange(of: geo.size) { _ in showControls() }
         }
-        .ignoresSafeArea()
         .statusBarHidden(true)
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
@@ -377,7 +473,7 @@ struct PlayerView: View {
     }
 
     @ViewBuilder
-    private func controls(landscape: Bool, insets: EdgeInsets) -> some View {
+    private func controls(landscape: Bool) -> some View {
         VStack(spacing: 0) {
             // Top bar
             HStack(spacing: 14) {
@@ -395,8 +491,8 @@ struct PlayerView: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.top, max(insets.top, 10))
-            .padding(.bottom, 10)
+            .padding(.top, landscape ? 6 : 10)
+            .padding(.bottom, landscape ? 6 : 10)
             .background(LinearGradient(colors: [.black.opacity(0.75), .clear],
                                        startPoint: .top, endPoint: .bottom))
 
@@ -412,8 +508,8 @@ struct PlayerView: View {
                     showControls()
                 } label: {
                     Text(ctl.playing ? "⏸" : "▶")
-                        .font(.system(size: 44))
-                        .frame(width: 76, height: 76)
+                        .font(.system(size: landscape ? 32 : 44))
+                        .frame(width: landscape ? 56 : 76, height: landscape ? 56 : 76)
                         .background(Color.black.opacity(0.45))
                         .clipShape(Circle())
                         .overlay(Circle().stroke(Color.yellow.opacity(0.7)))
@@ -452,11 +548,12 @@ struct PlayerView: View {
                     .font(.caption.monospacedDigit())
             }
             .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, max(insets.bottom, 12))
+            .padding(.top, landscape ? 4 : 8)
+            .padding(.bottom, landscape ? 6 : 12)
             .background(LinearGradient(colors: [.clear, .black.opacity(0.8)],
                                        startPoint: .top, endPoint: .bottom))
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .foregroundColor(.white)
     }
 }
