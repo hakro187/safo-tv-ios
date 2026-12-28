@@ -165,11 +165,12 @@ final class API: ObservableObject {
         while v.hasPrefix(".") { v.removeFirst() }
         return (v.isEmpty || v == "null") ? "mp4" : v
     }
-    /// Live uses HLS .m3u8 (AVPlayer cannot play raw .ts); player seeks to live edge.
+    /// Live uses raw MPEG-TS .ts (VLCKit decodes it; AVPlayer/HLS gave
+    /// audio-only on these streams). Player falls back to .m3u8 on error.
     func playURL(_ type: Int, _ o: Item) -> URL? {
         let u = enc(user), p = enc(pass)
         switch type {
-        case 0: return URL(string: "\(server)/live/\(u)/\(p)/\(API.cleanId(o.f["stream_id"])).m3u8")
+        case 0: return URL(string: "\(server)/live/\(u)/\(p)/\(API.cleanId(o.f["stream_id"])).ts")
         case 1: return URL(string: "\(server)/movie/\(u)/\(p)/\(API.cleanId(o.f["stream_id"])).\(API.cleanExt(o.f["container_extension"]))")
         default: return URL(string: "\(server)/series/\(u)/\(p)/\(API.cleanId(o.f["id"])).\(API.cleanExt(o.f["container_extension"]))")
         }

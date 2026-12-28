@@ -1,24 +1,250 @@
 import SwiftUI
 import AVFoundation
+import MobileVLCKit
 
-struct PlayerLayerView: UIViewRepresentable {
-    let player: AVPlayer
-    let gravity: AVLayerVideoGravity
-    func makeUIView(context: Context) -> PlayerUIView { PlayerUIView(player: player) }
-    func updateUIView(_ v: PlayerUIView, context: Context) { v.layerGravity = gravity }
+// MARK: - VLC engine
+// AVPlayer cannot decode many IPTV live streams (audio-only) nor MKV/AC3/DTS
+// movies. MobileVLCKit (libVLC) plays live MPEG-TS and virtually all VOD
+// containers/codecs, same as the Android build's ExoPlayer route.
+
+final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
+    let player = VLCMediaPlayer()
+    @Published var playing = false
+    @Published var buffering = true
+    @Published var current: Double = 0      // seconds
+    @Published var duration: Double = 0     // seconds, 0 for live/unknown
+    @Published var failed = false
+    private var fallbackURL: URL?
+    private var triedFallback = false
+    private var primaryURL: URL?
+    private var isStopping = false
+
+    override init() {
+        super.init()
+        player.delegate = self
+    }
+
+    func start(url: URL, fallback: URL?) {
+        isStopping = false
+        primaryURL = url
+        fallbackURL = fallback
+        triedFallback = false
+        load(url)
+    }
+
+    private func load(_ url: URL) {
+        failed = false
+        buffering = true
+        let media = VLCMedia(url: url)
+        media.addOptions([
+            "http-user-agent": "IPTVSmartersPlayer",
+            "network-caching": 2000
+        ])
+        player.media = media
+        player.rate = 1
+        player.play()
+    }
+
+    func retry() {
+        if let primaryURL { triedFallback = false; load(primaryURL) }
+    }
+
+    func togglePlay() {
+        if player.isPlaying { player.pause() } else { player.play() }
+    }
+
+    func seek(to seconds: Double) {
+        guard duration > 0 else { return }
+        let t = min(max(0, seconds), duration)
+        player.time = VLCTime(int: Int32(t * 1000))
+        current = t
+    }
+
+    func seekBy(_ delta: Double) {
+        let now = Double(player.time.intValue) / 1000
+        if duration > 0 {
+            seek(to: now + delta)
+        } else if delta < 0 {
+            // Live: allow jumping back within the buffer.
+            player.time = VLCTime(int: Int32(max(0, now + delta) * 1000))
+        }
+    }
+
+    func setRate(_ rate: Float) { player.rate = rate }
+
+    func stop() {
+        // Prevent the .stopped delegate callback from triggering the
+        // live fallback and restarting playback after dismissal.
+        isStopping = true
+        fallbackURL = nil
+        player.stop()
+        player.drawable = nil
+    }
+
+    // VLCMediaPlayerDelegate
+    func mediaPlayerStateChanged(_ aNotification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isStopping else { return }
+            switch self.player.state {
+            case .playing:
+                self.playing = true
+                self.buffering = false
+            case .paused:
+                self.playing = false
+                self.buffering = false
+            case .opening, .buffering:
+                self.buffering = true
+            case .error, .stopped, .ended:
+                self.playing = false
+                self.buffering = false
+                if self.player.state == .error || (self.current == 0 && self.player.state != .ended) {
+                    if !self.triedFallback, let fb = self.fallbackURL {
+                        self.triedFallback = true
+                        self.load(fb)
+                    } else if self.player.state == .error {
+                        self.failed = true
+                    }
+                }
+            default:
+                break
+            }
+            self.refreshTimes()
+        }
+    }
+
+    func mediaPlayerTimeChanged(_ aNotification: Notification) {
+        DispatchQueue.main.async { [weak self] in self?.refreshTimes() }
+    }
+
+    private func refreshTimes() {
+        let ms = Double(player.time.intValue)
+        if ms >= 0 { current = ms / 1000 }
+        if let len = player.media?.length.intValue, len > 0 {
+            duration = Double(len) / 1000
+        }
+        playing = player.isPlaying
+    }
 }
-final class PlayerUIView: UIView {
-    override class var layerClass: AnyClass { AVPlayerLayer.self }
-    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
-    var layerGravity: AVLayerVideoGravity = .resizeAspect { didSet { playerLayer.videoGravity = layerGravity } }
-    init(player: AVPlayer) {
-        super.init(frame: .zero)
+
+// MARK: - Video surface with aspect modes
+
+final class VideoContainerView: UIView {
+    let videoView = UIView()
+    weak var player: VLCMediaPlayer?
+    var aspectMode = 0 { didSet { setNeedsLayout() } } // 0 fit, 1 fill, 2 stretch
+    private var appliedRatio: String?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
         backgroundColor = .black
-        playerLayer.player = player
-        playerLayer.videoGravity = .resizeAspect
+        clipsToBounds = true
+        videoView.backgroundColor = .black
+        addSubview(videoView)
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let b = bounds
+        guard b.width > 0, b.height > 0 else { return }
+        switch aspectMode {
+        case 1: // fill: inner view has the video's aspect and covers bounds
+            let vs = player?.videoSize ?? .zero
+            if vs.width > 0, vs.height > 0 {
+                let scale = max(b.width / vs.width, b.height / vs.height)
+                let w = vs.width * scale, h = vs.height * scale
+                videoView.frame = CGRect(x: (b.width - w) / 2, y: (b.height - h) / 2,
+                                         width: w, height: h)
+            } else {
+                videoView.frame = b
+            }
+            applyRatio(nil)
+        case 2: // stretch: force video aspect to the screen's
+            videoView.frame = b
+            applyRatio("\(Int(b.width)):\(Int(b.height))")
+        default: // fit
+            videoView.frame = b
+            applyRatio(nil)
+        }
+    }
+
+    private func applyRatio(_ ratio: String?) {
+        guard appliedRatio != ratio else { return }
+        appliedRatio = ratio
+        if let ratio {
+            player?.videoAspectRatio = UnsafeMutablePointer(mutating: (ratio as NSString).utf8String)
+        } else {
+            player?.videoAspectRatio = nil
+        }
+        player?.scaleFactor = 0
+    }
 }
+
+struct VideoSurface: UIViewRepresentable {
+    let controller: VLCController
+    let aspectMode: Int
+    func makeUIView(context: Context) -> VideoContainerView {
+        let v = VideoContainerView()
+        v.player = controller.player
+        controller.player.drawable = v.videoView
+        v.aspectMode = aspectMode
+        return v
+    }
+    func updateUIView(_ v: VideoContainerView, context: Context) {
+        v.aspectMode = aspectMode
+        v.setNeedsLayout()
+    }
+}
+
+// MARK: - Gesture overlay (UIKit: reliable single/double/long-press, physical sides)
+
+struct GestureOverlay: UIViewRepresentable {
+    var onSingleTap: () -> Void
+    var onDoubleTapLeft: () -> Void
+    var onDoubleTapRight: () -> Void
+    var onLongPressRight: (Bool) -> Void
+
+    func makeUIView(context: Context) -> UIView {
+        let v = UIView()
+        v.backgroundColor = .clear
+        let c = context.coordinator
+        let single = UITapGestureRecognizer(target: c, action: #selector(Coordinator.single(_:)))
+        let double = UITapGestureRecognizer(target: c, action: #selector(Coordinator.double(_:)))
+        double.numberOfTapsRequired = 2
+        single.require(toFail: double)
+        let long = UILongPressGestureRecognizer(target: c, action: #selector(Coordinator.long(_:)))
+        long.minimumPressDuration = 0.45
+        v.addGestureRecognizer(single)
+        v.addGestureRecognizer(double)
+        v.addGestureRecognizer(long)
+        return v
+    }
+    func updateUIView(_ v: UIView, context: Context) { context.coordinator.parent = self }
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    final class Coordinator: NSObject {
+        var parent: GestureOverlay
+        init(parent: GestureOverlay) { self.parent = parent }
+        @objc func single(_ g: UITapGestureRecognizer) { parent.onSingleTap() }
+        @objc func double(_ g: UITapGestureRecognizer) {
+            guard let v = g.view else { return }
+            // Physical left/right halves (x grows rightwards regardless of RTL).
+            if g.location(in: v).x < v.bounds.width / 2 { parent.onDoubleTapLeft() }
+            else { parent.onDoubleTapRight() }
+        }
+        @objc func long(_ g: UILongPressGestureRecognizer) {
+            guard let v = g.view else { return }
+            let right = g.location(in: v).x >= v.bounds.width / 2
+            switch g.state {
+            case .began: if right { parent.onLongPressRight(true) }
+            case .ended, .cancelled, .failed: parent.onLongPressRight(false)
+            default: break
+            }
+        }
+    }
+}
+
+// MARK: - Player screen
 
 struct PlayerView: View {
     @EnvironmentObject var api: API
@@ -26,143 +252,211 @@ struct PlayerView: View {
     let url: URL
     let title: String
     let live: Bool
-    @State private var player: AVPlayer?
-    @State private var playing = true
-    @State private var current: Double = 0
-    @State private var duration: Double = 0
-    @State private var seeking = false
+
+    @StateObject private var ctl = VLCController()
     @State private var aspect = 0
     @State private var indicator = ""
-    @State private var errorText: String?
     @State private var controlsVisible = true
-    @State private var timeObserver: Any?
-    @State private var statusObserver: NSKeyValueObservation?
+    @State private var rotationLocked = false
+    @State private var scrubbing = false
+    @State private var scrubValue: Double = 0
+    @State private var hideWork: DispatchWorkItem?
 
-    private var gravity: AVLayerVideoGravity {
-        [.resizeAspect, .resizeAspectFill, .resize][aspect]
-    }
     private var aspectName: String { ["⛶ ملاءمة", "⛶ ملء", "⛶ تمدد"][aspect] }
+
     private func fmt(_ s: Double) -> String {
         guard s.isFinite, s >= 0 else { return "0:00" }
         let t = Int(s); let h = t / 3600, m = t % 3600 / 60, x = t % 60
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, x) : String(format: "%d:%02d", m, x)
     }
+
     private func showIndicator(_ t: String) {
         indicator = t
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { if indicator == t { indicator = "" } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+            if indicator == t { indicator = "" }
+        }
     }
-    private func seek(_ delta: Double) {
-        guard let player else { return }
-        let t = max(0, player.currentTime().seconds + delta)
-        player.seek(to: CMTime(seconds: t, preferredTimescale: 600))
-        showIndicator(delta > 0 ? "⏩ 10" : "⏪ 10")
+
+    private func scheduleHide() {
+        hideWork?.cancel()
+        let work = DispatchWorkItem {
+            if ctl.playing && !scrubbing { controlsVisible = false }
+        }
+        hideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)
+    }
+
+    private func showControls() {
+        controlsVisible = true
+        scheduleHide()
+    }
+
+    private func setRotationLock(_ locked: Bool) {
+        rotationLocked = locked
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first
+        var mask: UIInterfaceOrientationMask = .allButUpsideDown
+        if locked, let o = scene?.interfaceOrientation {
+            switch o {
+            case .portrait: mask = .portrait
+            case .landscapeLeft: mask = .landscapeLeft
+            case .landscapeRight: mask = .landscapeRight
+            default: mask = .allButUpsideDown
+            }
+        }
+        AppDelegate.orientationLock = mask
+        scene?.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+        scene?.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        showIndicator(locked ? "🔒 التدوير مقفل" : "🔓 التدوير تلقائي")
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            if let player {
-                PlayerLayerView(player: player, gravity: gravity).ignoresSafeArea()
-            }
-            // Gesture zones: double-tap sides ±10s, hold right 1.5x, single tap controls.
-            HStack(spacing: 0) {
-                Color.clear.contentShape(Rectangle())
-                    .onTapGesture(count: 2) { seek(-10) }
-                    .onTapGesture { controlsVisible.toggle() }
-                Color.clear.contentShape(Rectangle())
-                    .onTapGesture(count: 2) { seek(10) }
-                    .onTapGesture { controlsVisible.toggle() }
-                    .onLongPressGesture(minimumDuration: 0.45, pressing: { pressing in
-                        guard let player else { return }
-                        if pressing { player.rate = 1.5; showIndicator("1.5x ⏩") }
-                        else if player.rate != 0 { player.rate = 1; showIndicator("1x") }
-                    }, perform: {})
-            }
-            .padding(.vertical, 80)
-            if !indicator.isEmpty {
-                Text(indicator).font(.system(size: 42, weight: .bold)).foregroundColor(.yellow)
-                    .shadow(radius: 8)
-            }
-            if controlsVisible {
-                VStack {
-                    HStack {
-                        Button("› رجوع") { dismiss() }
-                        Text(title).lineLimit(1).bold()
-                        Spacer()
-                        Button(aspectName) { aspect = (aspect + 1) % 3 }
+        GeometryReader { geo in
+            let landscape = geo.size.width > geo.size.height
+            ZStack {
+                Color.black
+                VideoSurface(controller: ctl, aspectMode: aspect)
+                GestureOverlay(
+                    onSingleTap: { controlsVisible ? (controlsVisible = false) : showControls() },
+                    onDoubleTapLeft: { ctl.seekBy(-10); showIndicator("⏪ 10"); showControls() },
+                    onDoubleTapRight: { ctl.seekBy(10); showIndicator("⏩ 10"); showControls() },
+                    onLongPressRight: { pressing in
+                        if pressing { ctl.setRate(1.5); showIndicator("1.5x ⏩") }
+                        else { ctl.setRate(1); showIndicator("1x") }
                     }
-                    .padding()
-                    .background(LinearGradient(colors: [.black.opacity(0.7), .clear],
-                                               startPoint: .top, endPoint: .bottom))
-                    Spacer()
-                    HStack(spacing: 12) {
-                        Button(playing ? "⏸" : "▶") {
-                            guard let player else { return }
-                            if playing { player.pause() } else { player.play() }
-                            playing.toggle()
-                        }.font(.title2)
-                        Text(fmt(current)).font(.caption.monospacedDigit())
-                        Slider(value: Binding(
-                            get: { duration > 0 ? current / duration : 0 },
-                            set: { v in
-                                seeking = true
-                                player?.seek(to: CMTime(seconds: v * duration, preferredTimescale: 600)) { _ in seeking = false }
-                            }), in: 0...1)
-                        .tint(.yellow)
-                        Text(live ? "مباشر" : fmt(duration)).font(.caption.monospacedDigit())
+                )
+                if ctl.buffering && !ctl.failed {
+                    ProgressView().tint(.yellow).scaleEffect(1.6)
+                }
+                if !indicator.isEmpty {
+                    Text(indicator).font(.system(size: 40, weight: .bold))
+                        .foregroundColor(.yellow).shadow(radius: 8)
+                        .allowsHitTesting(false)
+                }
+                if controlsVisible {
+                    controls(landscape: landscape, insets: geo.safeAreaInsets)
+                }
+                if ctl.failed {
+                    VStack(spacing: 12) {
+                        Text("تعذر التشغيل").bold()
+                        Text(api.mask(url)).font(.footnote).multilineTextAlignment(.center)
+                        HStack(spacing: 12) {
+                            Button("إعادة المحاولة") { ctl.retry() }
+                            Button("رجوع") { dismiss() }
+                        }
                     }
-                    .padding()
-                    .background(LinearGradient(colors: [.clear, .black.opacity(0.75)],
-                                               startPoint: .top, endPoint: .bottom))
+                    .foregroundColor(.white)
+                    .padding().background(Color(red: 0.16, green: 0.04, blue: 0.03).opacity(0.95))
+                    .cornerRadius(16).padding()
                 }
-                .foregroundColor(.white)
             }
-            if let errorText {
-                VStack(spacing: 10) {
-                    Text("تعذر التشغيل").bold()
-                    Text(errorText).font(.footnote).multilineTextAlignment(.center)
-                    Button("رجوع") { dismiss() }
-                }
-                .padding().background(Color(red: 0.16, green: 0.04, blue: 0.03).opacity(0.95))
-                .cornerRadius(16).padding()
-            }
+            .frame(width: geo.size.width, height: geo.size.height)
         }
+        .ignoresSafeArea()
+        .statusBarHidden(true)
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
-        .onAppear { start() }
-        .onDisappear { stop() }
+        .onAppear {
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setActive(true)
+            ctl.start(url: url, fallback: live ? m3u8Fallback : nil)
+            scheduleHide()
+        }
+        .onDisappear {
+            hideWork?.cancel()
+            ctl.stop()
+            if rotationLocked { setRotationLock(false) }
+        }
+        .onChange(of: ctl.playing) { _ in scheduleHide() }
     }
-    private func start() {
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        try? AVAudioSession.sharedInstance().setActive(true)
-        let item = AVPlayerItem(url: url)
-        let p = AVPlayer(playerItem: item)
-        player = p
-        statusObserver = item.observe(\.status, options: [.new]) { item, _ in
-            DispatchQueue.main.async {
-                if item.status == .failed {
-                    errorText = "صيغة لا يدعمها مشغل آبل (MKV/AVI أو صوت AC3/DTS مثلًا).\n\(api.mask(url))"
-                } else if item.status == .readyToPlay, live,
-                          let range = item.seekableTimeRanges.last?.timeRangeValue {
-                    let end = CMTimeGetSeconds(range.start + range.duration)
-                    if end.isFinite, end > 3 {
-                        p.seek(to: CMTime(seconds: end - 2, preferredTimescale: 600))
-                    }
+
+    private var m3u8Fallback: URL? {
+        var s = url.absoluteString
+        if s.hasSuffix(".ts") { s = String(s.dropLast(3)) + ".m3u8" }
+        return URL(string: s)
+    }
+
+    @ViewBuilder
+    private func controls(landscape: Bool, insets: EdgeInsets) -> some View {
+        VStack(spacing: 0) {
+            // Top bar
+            HStack(spacing: 14) {
+                Button("› رجوع") { dismiss() }
+                Text(title).lineLimit(1).bold()
+                Spacer()
+                Button(aspectName) {
+                    aspect = (aspect + 1) % 3
+                    showIndicator(aspectName)
+                    showControls()
+                }
+                Button(rotationLocked ? "🔒 تدوير" : "🔓 تدوير") {
+                    setRotationLock(!rotationLocked)
+                    showControls()
                 }
             }
+            .padding(.horizontal, 16)
+            .padding(.top, max(insets.top, 10))
+            .padding(.bottom, 10)
+            .background(LinearGradient(colors: [.black.opacity(0.75), .clear],
+                                       startPoint: .top, endPoint: .bottom))
+
+            Spacer()
+
+            // Center transport
+            HStack(spacing: landscape ? 44 : 30) {
+                Button { ctl.seekBy(-10); showIndicator("⏪ 10"); showControls() } label: {
+                    Text("⏪").font(.system(size: 30))
+                }
+                Button {
+                    ctl.togglePlay()
+                    showControls()
+                } label: {
+                    Text(ctl.playing ? "⏸" : "▶")
+                        .font(.system(size: 44))
+                        .frame(width: 76, height: 76)
+                        .background(Color.black.opacity(0.45))
+                        .clipShape(Circle())
+                        .overlay(Circle().stroke(Color.yellow.opacity(0.7)))
+                }
+                Button { ctl.seekBy(10); showIndicator("⏩ 10"); showControls() } label: {
+                    Text("⏩").font(.system(size: 30))
+                }
+            }
+            .padding(.bottom, landscape ? 6 : 14)
+
+            // Bottom seek bar — always present, compact in landscape
+            HStack(spacing: 10) {
+                Text(fmt(scrubbing ? scrubValue : ctl.current))
+                    .font(.caption.monospacedDigit())
+                Slider(
+                    value: Binding(
+                        get: { ctl.duration > 0 ? (scrubbing ? scrubValue : ctl.current) : 0 },
+                        set: { scrubValue = $0 }
+                    ),
+                    in: 0...max(ctl.duration, 1),
+                    onEditingChanged: { editing in
+                        if editing {
+                            scrubbing = true
+                            scrubValue = ctl.current
+                            hideWork?.cancel()
+                        } else {
+                            ctl.seek(to: scrubValue)
+                            scrubbing = false
+                            showControls()
+                        }
+                    }
+                )
+                .tint(.yellow)
+                .disabled(ctl.duration <= 0)
+                Text(live && ctl.duration <= 0 ? "مباشر" : fmt(ctl.duration))
+                    .font(.caption.monospacedDigit())
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, max(insets.bottom, 12))
+            .background(LinearGradient(colors: [.clear, .black.opacity(0.8)],
+                                       startPoint: .top, endPoint: .bottom))
         }
-        timeObserver = p.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { t in
-            if !seeking { current = t.seconds }
-            if let d = p.currentItem?.duration.seconds, d.isFinite { duration = d }
-            playing = p.rate != 0
-        }
-        p.play()
-    }
-    private func stop() {
-        if let timeObserver, let player { player.removeTimeObserver(timeObserver) }
-        statusObserver?.invalidate()
-        player?.pause()
-        player = nil
+        .foregroundColor(.white)
     }
 }
