@@ -2,6 +2,24 @@ import SwiftUI
 
 let gold = Color(red: 0.91, green: 0.76, blue: 0.42)
 
+/// Player is presented MODALLY (fullScreenCover), never pushed in the
+/// NavigationStack: a pushed player + AVPlayerViewController native
+/// fullscreen + custom orientation handling froze/disappeared on
+/// rotation in both engines (v2-v5). Modal presentation is the
+/// structure Apple documents for video players.
+struct PlayRequest: Identifiable {
+    let id = UUID()
+    let url: URL; let title: String; let live: Bool
+}
+
+extension View {
+    func playerCover(_ req: Binding<PlayRequest?>) -> some View {
+        fullScreenCover(item: req) { r in
+            PlayerView(url: r.url, title: r.title, live: r.live)
+        }
+    }
+}
+
 struct Bg: View {
     var body: some View {
         ZStack {
@@ -225,6 +243,7 @@ struct ItemsView: View {
     @State private var items: [Item] = []
     @State private var error: String?
     @State private var loading = true
+    @State private var play: PlayRequest?
     var body: some View {
         ScrollView {
             if loading { ProgressView().tint(gold).padding(.top, 60) }
@@ -233,13 +252,17 @@ struct ItemsView: View {
             else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)], spacing: 12) {
                     ForEach(items.prefix(2000)) { item in
-                        NavigationLink {
-                            if type == 0, let url = api.playURL(0, item) {
-                                PlayerView(url: url, title: item.name, live: true)
-                            } else {
-                                DetailsView(type: type, item: item)
-                            }
-                        } label: { ItemCell(type: type, item: item) }
+                        if type == 0 {
+                            Button {
+                                if let url = api.playURL(0, item) {
+                                    play = PlayRequest(url: url, title: item.name, live: true)
+                                }
+                            } label: { ItemCell(type: type, item: item) }
+                            .buttonStyle(.plain)
+                        } else {
+                            NavigationLink { DetailsView(type: type, item: item) }
+                                label: { ItemCell(type: type, item: item) }
+                        }
                     }
                 }
                 .padding(16)
@@ -247,6 +270,7 @@ struct ItemsView: View {
         }
         .background(Bg())
         .navigationTitle(title)
+        .playerCover($play)
         .task {
             if favoritesOnly { items = api.favs(type); loading = false; return }
             do { items = try await api.streams(type, categoryId: categoryId) }
@@ -265,6 +289,7 @@ struct DetailsView: View {
     @State private var translated: String?
     @State private var showOriginal = false
     @State private var fav = false
+    @State private var play: PlayRequest?
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -285,7 +310,7 @@ struct DetailsView: View {
                 }
                 HStack(spacing: 10) {
                     if type == 1, let url = api.playURL(1, item) {
-                        NavigationLink { PlayerView(url: url, title: item.name, live: false) } label: {
+                        Button { play = PlayRequest(url: url, title: item.name, live: false) } label: {
                             Text("▶ تشغيل").font(.headline).frame(maxWidth: .infinity).padding()
                                 .background(LinearGradient(colors: [Color(red: 1, green: 0.85, blue: 0.47),
                                                                      Color(red: 0.85, green: 0.6, blue: 0.12)],
@@ -312,9 +337,10 @@ struct DetailsView: View {
                     Text("الموسم \(season)").font(.headline).foregroundColor(gold)
                     ForEach(episodes[season] ?? []) { ep in
                         if let url = api.playURL(2, ep) {
-                            NavigationLink { PlayerView(url: url, title: ep.name, live: false) } label: {
+                            Button { play = PlayRequest(url: url, title: ep.name, live: false) } label: {
                                 GlassCard(icon: "▶", title: ep.f["title"] ?? ep.name)
                             }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -323,6 +349,7 @@ struct DetailsView: View {
         }
         .background(Bg())
         .navigationTitle(item.name)
+        .playerCover($play)
         .onAppear { fav = api.isFav(type, item) }
         .task { await load() }
     }
@@ -356,6 +383,7 @@ struct SearchView: View {
     @State private var query = ""
     @State private var catalogs: [[Item]] = [[], [], []]
     @State private var loaded = [false, false, false]
+    @State private var play: PlayRequest?
     func norm(_ s: String) -> String {
         var v = s.lowercased()
         for (a, b) in [("إ", "ا"), ("أ", "ا"), ("آ", "ا"), ("ة", "ه"), ("ى", "ي"), ("ـ", "")] {
@@ -383,13 +411,17 @@ struct SearchView: View {
                                 .font(.headline).foregroundColor(gold)
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)], spacing: 12) {
                                 ForEach(hits(t)) { item in
-                                    NavigationLink {
-                                        if t == 0, let url = api.playURL(0, item) {
-                                            PlayerView(url: url, title: item.name, live: true)
-                                        } else {
-                                            DetailsView(type: t, item: item)
-                                        }
-                                    } label: { ItemCell(type: t, item: item) }
+                                    if t == 0 {
+                                        Button {
+                                            if let url = api.playURL(0, item) {
+                                                play = PlayRequest(url: url, title: item.name, live: true)
+                                            }
+                                        } label: { ItemCell(type: t, item: item) }
+                                        .buttonStyle(.plain)
+                                    } else {
+                                        NavigationLink { DetailsView(type: t, item: item) }
+                                            label: { ItemCell(type: t, item: item) }
+                                    }
                                 }
                             }
                         }
@@ -403,6 +435,7 @@ struct SearchView: View {
         }
         .background(Bg())
         .navigationTitle("بحث")
+        .playerCover($play)
         .task {
             for t in 0..<3 {
                 catalogs[t] = (try? await api.streams(t, categoryId: nil)) ?? []

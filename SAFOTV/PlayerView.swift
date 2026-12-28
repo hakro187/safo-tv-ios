@@ -311,8 +311,9 @@ struct VideoSurface: UIViewRepresentable {
     func updateUIView(_ v: VideoContainerView, context: Context) {
         v.player = controller.player
         v.aspectMode = aspectMode
+        // No layoutIfNeeded here: forcing layout inside SwiftUI's update
+        // pass can recurse during rotation and freeze the whole screen.
         v.setNeedsLayout()
-        v.layoutIfNeeded()
     }
 }
 
@@ -378,7 +379,6 @@ struct VLCPlayerView: View {
     @State private var aspect = 0
     @State private var indicator = ""
     @State private var controlsVisible = true
-    @State private var rotationLocked = false
     @State private var scrubbing = false
     @State private var scrubValue: Double = 0
     @State private var hideWork: DispatchWorkItem?
@@ -412,24 +412,6 @@ struct VLCPlayerView: View {
         scheduleHide()
     }
 
-    private func setRotationLock(_ locked: Bool) {
-        rotationLocked = locked
-        let scene = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }.first
-        var mask: UIInterfaceOrientationMask = .allButUpsideDown
-        if locked, let o = scene?.interfaceOrientation {
-            switch o {
-            case .portrait: mask = .portrait
-            case .landscapeLeft: mask = .landscapeLeft
-            case .landscapeRight: mask = .landscapeRight
-            default: mask = .allButUpsideDown
-            }
-        }
-        AppDelegate.orientationLock = mask
-        scene?.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
-        scene?.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
-        showIndicator(locked ? "🔒 التدوير مقفل" : "🔓 التدوير تلقائي")
-    }
 
     var body: some View {
         // Only the video/gesture layers ignore the safe area. The controls
@@ -481,14 +463,6 @@ struct VLCPlayerView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onChange(of: geo.size) { _ in showControls() }
-            .onReceive(NotificationCenter.default.publisher(
-                for: UIDevice.orientationDidChangeNotification)) { _ in
-                // GeometryReader size change alone did not reliably
-                // re-show controls on rotation; force it, and again
-                // after the rotation animation settles.
-                showControls()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { showControls() }
-            }
         }
         .statusBarHidden(true)
         .navigationBarBackButtonHidden(true)
@@ -502,7 +476,6 @@ struct VLCPlayerView: View {
         .onDisappear {
             hideWork?.cancel()
             ctl.stop()
-            if rotationLocked { setRotationLock(false) }
         }
         .onChange(of: ctl.playing) { _ in scheduleHide() }
     }
@@ -523,10 +496,6 @@ struct VLCPlayerView: View {
                 Button(aspectName) {
                     aspect = (aspect + 1) % 3
                     showIndicator(aspectName)
-                    showControls()
-                }
-                Button(rotationLocked ? "🔒 تدوير" : "🔓 تدوير") {
-                    setRotationLock(!rotationLocked)
                     showControls()
                 }
             }
@@ -622,7 +591,7 @@ struct AVPlayerScreen: UIViewControllerRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(onFailure: onFailure) }
 
-    func makeUIViewController(context: Context) -> AVPlayerViewController {
+    func makeUIViewController(context: Context) -> UIViewController {
         let asset = AVURLAsset(url: url, options: [
             "AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": "IPTVSmartersPlayer"]
         ])
@@ -638,9 +607,11 @@ struct AVPlayerScreen: UIViewControllerRepresentable {
         vc.showsPlaybackControls = true
         vc.videoGravity = .resizeAspect
         vc.allowsPictureInPicturePlayback = true
-        // Native fullscreen: Apple owns rotation, seek bar, skip buttons.
-        vc.entersFullScreenWhenPlaybackBegins = true
-        vc.exitsFullScreenWhenPlaybackEnds = false
+        // Presented modally full-screen by UIKit (fullScreenCover);
+        // do NOT also auto-enter native fullscreen -- double
+        // presentation inside a NavigationStack push was a prime
+        // rotation-freeze suspect. Apple owns controls/rotation here.
+        vc.entersFullScreenWhenPlaybackBegins = false
         // Diagnostic badge: which engine is actually playing. Lives in
         // contentOverlayView so it survives native fullscreen/rotation.
         if let overlay = vc.contentOverlayView {
@@ -660,19 +631,36 @@ struct AVPlayerScreen: UIViewControllerRepresentable {
         }
         context.coordinator.viewController = vc
         context.coordinator.attach(player: player, item: item, live: live)
+        // Known-good structure: plain UIKit container VC with the
+        // AVPlayerViewController as a proper child (addChild /
+        // didMove), pinned to all edges. Returning the player VC
+        // directly as a SwiftUI representable inside a nav push is
+        // not the structure Apple documents.
+        let container = UIViewController()
+        container.view.backgroundColor = .black
+        container.addChild(vc)
+        vc.view.translatesAutoresizingMaskIntoConstraints = false
+        container.view.addSubview(vc.view)
+        NSLayoutConstraint.activate([
+            vc.view.topAnchor.constraint(equalTo: container.view.topAnchor),
+            vc.view.bottomAnchor.constraint(equalTo: container.view.bottomAnchor),
+            vc.view.leadingAnchor.constraint(equalTo: container.view.leadingAnchor),
+            vc.view.trailingAnchor.constraint(equalTo: container.view.trailingAnchor)
+        ])
+        vc.didMove(toParent: container)
         player.play()
-        return vc
+        return container
     }
 
-    func updateUIViewController(_ vc: AVPlayerViewController, context: Context) {
+    func updateUIViewController(_ vc: UIViewController, context: Context) {
         context.coordinator.onFailure = onFailure
     }
 
-    static func dismantleUIViewController(_ vc: AVPlayerViewController,
+    static func dismantleUIViewController(_ vc: UIViewController,
                                           coordinator: Coordinator) {
         coordinator.detach()
-        vc.player?.pause()
-        vc.player = nil
+        coordinator.viewController?.player?.pause()
+        coordinator.viewController?.player = nil
     }
 
     final class Coordinator: NSObject, AVPlayerViewControllerDelegate {
@@ -684,22 +672,6 @@ struct AVPlayerScreen: UIViewControllerRepresentable {
         private var startedAt = Date()
         private var sawVideo = false
         weak var viewController: AVPlayerViewController?
-        private var isFullScreen = false
-        private var pendingFailure = false
-        private var pendingReason = ""
-
-        func playerViewController(_ playerViewController: AVPlayerViewController,
-                                  willBeginFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator) {
-            isFullScreen = true
-        }
-        func playerViewController(_ playerViewController: AVPlayerViewController,
-                                  didEndFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator) {
-            isFullScreen = false
-            if pendingFailure {
-                pendingFailure = false
-                onFailure(pendingReason)
-            }
-        }
 
         init(onFailure: @escaping (String) -> Void) { self.onFailure = onFailure }
 
@@ -767,17 +739,7 @@ struct AVPlayerScreen: UIViewControllerRepresentable {
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.fired else { return }
                 self.fired = true
-                if self.isFullScreen {
-                    // Removing the representable mid-fullscreen races the
-                    // system presentation. Exit fullscreen first; the
-                    // delegate callback then performs the switch. If the
-                    // dismiss is ignored, switch when safo exits manually.
-                    self.pendingFailure = true
-                    self.pendingReason = reason
-                    self.viewController?.dismiss(animated: true)
-                } else {
-                    self.onFailure(reason)
-                }
+                self.onFailure(reason)
             }
         }
     }

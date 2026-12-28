@@ -1,18 +1,12 @@
 import SwiftUI
-import UIKit
 
-final class AppDelegate: NSObject, UIApplicationDelegate {
-    /// Player rotation lock writes here; default allows auto-rotate.
-    static var orientationLock: UIInterfaceOrientationMask = .allButUpsideDown
-    func application(_ application: UIApplication,
-                     supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
-        Self.orientationLock
-    }
-}
+// No AppDelegate orientation override: Info.plist
+// UISupportedInterfaceOrientations alone governs rotation. A custom
+// supportedInterfaceOrientationsFor + rotation-lock state was one of
+// several interferences removed in the v6 rotation audit.
 
 @main
 struct SAFOTVApp: App {
-    @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var api = API.shared
     var body: some Scene {
         WindowGroup {
