@@ -22,12 +22,24 @@ extension View {
 
 struct Bg: View {
     var body: some View {
-        ZStack {
-            Color.black
-            Image("bg").resizable().scaledToFill().opacity(0.8)
-            LinearGradient(colors: [.black.opacity(0.05), .black.opacity(0.55), .black.opacity(0.92)],
-                           startPoint: .top, endPoint: .bottom)
-        }.ignoresSafeArea()
+        // Root cause of landscape UI flying off-screen: a resizable
+        // scaledToFill image with NO frame sizes the ZStack to the
+        // image's filled size (taller/wider than the screen in
+        // landscape), pushing every screen's content out of bounds.
+        // Pin the background to the exact geometry and clip it.
+        GeometryReader { geo in
+            ZStack {
+                Color.black
+                Image("bg").resizable().scaledToFill()
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped().opacity(0.8)
+                LinearGradient(colors: [.black.opacity(0.05), .black.opacity(0.55), .black.opacity(0.92)],
+                               startPoint: .top, endPoint: .bottom)
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
+        }
+        .ignoresSafeArea()
     }
 }
 
@@ -103,8 +115,9 @@ struct LoginView: View {
     @State private var error: String?
     @State private var busy = false
     var body: some View {
+        ScrollView {
         VStack(spacing: 14) {
-            Spacer()
+            Spacer(minLength: 12)
             Text("SAFO TV").font(.system(size: 40, weight: .bold)).tracking(3).foregroundColor(gold)
             Text("honey").foregroundColor(gold.opacity(0.85))
             if let error { Text(error).foregroundColor(.red.opacity(0.9)).multilineTextAlignment(.center) }
@@ -139,19 +152,23 @@ struct LoginView: View {
                                        startPoint: .top, endPoint: .bottom))
             .foregroundColor(Color(red: 0.14, green: 0.09, blue: 0.01))
             .cornerRadius(16)
-            Spacer()
+            Spacer(minLength: 12)
         }
-        .padding(.horizontal, 22)
+        .frame(maxWidth: 560)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 22).padding(.vertical, 16)
+        }
         .onAppear { server = api.server; user = api.user }
     }
 }
 
 struct HomeView: View {
+    @Environment(\.verticalSizeClass) var vSize
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 12) {
-                    Color.clear.frame(height: 96)
+                    Color.clear.frame(height: vSize == .compact ? 8 : 96)
                     NavigationLink { CategoriesView(type: 0) } label: {
                         GlassCard(icon: "📺", title: "القنوات", en: "CHANNELS")
                     }
@@ -168,6 +185,7 @@ struct HomeView: View {
                         GlassCard(icon: "🔍", title: "بحث", en: "SEARCH")
                     }
                 }
+                .frame(maxWidth: 760).frame(maxWidth: .infinity)
                 .padding(.horizontal, 16).padding(.bottom, 28)
             }
             .background(Bg())
@@ -198,6 +216,7 @@ struct CategoriesView: View {
                 if loading { ProgressView().tint(gold).padding() }
                 if let error { Text(error).foregroundColor(.red.opacity(0.9)).padding() }
             }
+            .frame(maxWidth: 760).frame(maxWidth: .infinity)
             .padding(.horizontal, 16).padding(.vertical, 16)
         }
         .background(Bg())

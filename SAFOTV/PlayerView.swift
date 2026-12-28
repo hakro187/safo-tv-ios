@@ -26,6 +26,8 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var lastAdvanceAt = Date.distantPast
     private var stallTimer: Timer?
     private var pendingSeek: Double?
+    private var pendingSeekDeadline = Date.distantPast
+    private var lastSeekAttemptAt = Date.distantPast
 
     override init() {
         super.init()
@@ -40,17 +42,28 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         load(url)
     }
 
-    private func load(_ url: URL) {
+    private func load(_ url: URL, startAt: Double? = nil) {
         failed = false
         buffering = true
         lastTimeMs = -1
         lastAdvanceAt = Date()
         startStallTimer()
         let media = VLCMedia(url: url)
-        media.addOptions([
+        var options: [String: Any] = [
             "http-user-agent": "IPTVSmartersPlayer",
             "network-caching": 2000
-        ])
+        ]
+        // Resume at the pre-rotation position from the first frame:
+        // seeking after .playing was unreliable (libVLC ignores seeks
+        // issued before the input is seekable), which restarted VOD
+        // from 0 on every rotation. start-time is honoured by libVLC
+        // at input open.
+        if let startAt, startAt > 2 {
+            options["start-time"] = startAt
+            pendingSeek = startAt
+            pendingSeekDeadline = Date().addingTimeInterval(20)
+        }
+        media.addOptions(options)
         player.media = media
         player.rate = 1
         player.play()
@@ -61,10 +74,12 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// Full media restart at the same position forces a fresh vout.
     func restartPreservingPosition() {
         guard !isStopping, player.media != nil else { return }
-        let pos = current
+        // Read the player's own clock, not the published value (which
+        // can lag a tick behind at the moment of rotation).
+        let pos = max(current, Double(player.time.intValue) / 1000)
         let url = (triedFallback ? fallbackURL : primaryURL) ?? primaryURL
         guard let url else { return }
-        pendingSeek = duration > 0 && pos > 2 ? pos : nil
+        let resumeAt = duration > 0 && pos > 2 ? pos : nil
         // Sequence after stop: an immediate reload can be cancelled by
         // libVLC's asynchronous stop. isStopping also suppresses the
         // .stopped delegate fallback during the restart. Live streams
@@ -74,7 +89,7 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self else { return }
             self.isStopping = false
-            self.load(url)
+            self.load(url, startAt: resumeAt)
         }
     }
 
@@ -124,10 +139,8 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             case .playing:
                 self.playing = true
                 self.buffering = false
-                if let seek = self.pendingSeek {
-                    self.pendingSeek = nil
-                    self.seek(to: seek)
-                }
+                // pendingSeek is verified/corrected in refreshTimes;
+                // a one-shot seek here raced libVLC input readiness.
             case .paused:
                 self.playing = false
                 self.buffering = false
@@ -166,6 +179,17 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             duration = Double(len) / 1000
         }
         playing = player.isPlaying
+        if let target = pendingSeek {
+            if current >= target - 5 || Date() > pendingSeekDeadline {
+                pendingSeek = nil
+            } else if player.isPlaying, duration > 0,
+                      Date().timeIntervalSince(lastSeekAttemptAt) > 2 {
+                lastSeekAttemptAt = Date()
+                // Direct set: seek(to:) also writes `current`, which
+                // would fake success and clear the verification.
+                player.time = VLCTime(int: Int32(min(target, duration) * 1000))
+            }
+        }
         if ms > lastTimeMs + 100 || ms < lastTimeMs - 1000 {
             // Advanced, or seeked backwards: either way playback is alive.
             lastTimeMs = ms
