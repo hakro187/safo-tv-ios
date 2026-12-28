@@ -78,10 +78,10 @@ final class API: ObservableObject {
         let resp: URLResponse
         do {
             (data, resp) = try await URLSession.shared.data(for: req)
-        } catch let e as URLError where e.code == .appTransportSecurityRequiresSecureConnection,
-                  url.scheme == "http",
-                  var c = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+        } catch let e as URLError where e.code == .appTransportSecurityRequiresSecureConnection {
             // ATS blocked plain HTTP (e.g. signer stripped ATS keys): retry over HTTPS.
+            guard url.scheme == "http",
+                  var c = URLComponents(url: url, resolvingAgainstBaseURL: false) else { throw e }
             c.scheme = "https"
             guard let secure = c.url else { throw e }
             req.url = secure
