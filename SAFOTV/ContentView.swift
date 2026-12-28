@@ -1,0 +1,458 @@
+import SwiftUI
+
+let gold = Color(red: 0.91, green: 0.76, blue: 0.42)
+
+struct Bg: View {
+    var body: some View {
+        ZStack {
+            Color.black
+            Image("bg").resizable().scaledToFill().opacity(0.8)
+            LinearGradient(colors: [.black.opacity(0.05), .black.opacity(0.55), .black.opacity(0.92)],
+                           startPoint: .top, endPoint: .bottom)
+        }.ignoresSafeArea()
+    }
+}
+
+struct GlassCard: View {
+    var icon: String; var title: String; var en: String = ""
+    var body: some View {
+        ZStack(alignment: .leading) {
+            Text("🫁").font(.system(size: 64)).opacity(0.16).offset(x: 56)
+            HStack(spacing: 14) {
+                ZStack {
+                    Circle().fill(LinearGradient(colors: [.white.opacity(0.28), .white.opacity(0.05)],
+                                                 startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .overlay(Circle().stroke(gold.opacity(0.8), lineWidth: 1))
+                        .frame(width: 58, height: 58)
+                        .shadow(color: .black.opacity(0.5), radius: 8, y: 4)
+                    Text(icon).font(.system(size: 26))
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.system(size: 21, weight: .bold)).foregroundColor(Color(red: 0.96, green: 0.92, blue: 0.82))
+                    if !en.isEmpty {
+                        Text(en).font(.system(size: 11)).tracking(4).foregroundColor(gold.opacity(0.85))
+                    }
+                }
+                Spacer()
+                Text("‹").font(.system(size: 26)).foregroundColor(gold)
+            }
+            .padding(18)
+        }
+        .background(LinearGradient(colors: [Color(red: 0.08, green: 0.07, blue: 0.06).opacity(0.62),
+                                            Color.black.opacity(0.45)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing))
+        .overlay(alignment: .top) {
+            // honey drip on top edge
+            Capsule().fill(LinearGradient(colors: [Color(red: 1, green: 0.81, blue: 0.37),
+                                                   Color(red: 0.84, green: 0.56, blue: 0.08).opacity(0.0)],
+                                          startPoint: .top, endPoint: .bottom))
+                .frame(width: 150, height: 14).offset(y: -2).opacity(0.85)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 22))
+        .overlay(RoundedRectangle(cornerRadius: 22).stroke(gold.opacity(0.75), lineWidth: 1))
+        .shadow(color: .black.opacity(0.55), radius: 16, y: 8)
+    }
+}
+
+struct ContentView: View {
+    @EnvironmentObject var api: API
+    @State private var checking = true
+    var body: some View {
+        ZStack {
+            Bg()
+            if checking {
+                ProgressView().tint(gold)
+            } else if api.loggedIn {
+                HomeView()
+            } else {
+                LoginView()
+            }
+        }
+        .task {
+            if !api.user.isEmpty && !api.pass.isEmpty {
+                try? await api.auth()
+            }
+            checking = false
+        }
+    }
+}
+
+struct LoginView: View {
+    @EnvironmentObject var api: API
+    @State private var user = ""
+    @State private var pass = ""
+    @State private var error: String?
+    @State private var busy = false
+    var body: some View {
+        VStack(spacing: 14) {
+            Spacer()
+            Text("SAFO TV").font(.system(size: 40, weight: .bold)).tracking(3).foregroundColor(gold)
+            Text("honey").foregroundColor(gold.opacity(0.85))
+            if let error { Text(error).foregroundColor(.red.opacity(0.9)).multilineTextAlignment(.center) }
+            TextField("اسم المستخدم", text: $user)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .padding().background(Color.black.opacity(0.6)).cornerRadius(16)
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(gold.opacity(0.6)))
+            SecureField("كلمة المرور", text: $pass)
+                .padding().background(Color.black.opacity(0.6)).cornerRadius(16)
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(gold.opacity(0.6)))
+            Button {
+                Task {
+                    busy = true; error = nil
+                    api.user = user.trimmingCharacters(in: .whitespaces)
+                    api.pass = pass
+                    do { try await api.auth(); api.save() }
+                    catch { self.error = error.localizedDescription }
+                    busy = false
+                }
+            } label: {
+                if busy { ProgressView().tint(.black) }
+                else { Text("دخول").font(.headline) }
+            }
+            .frame(maxWidth: .infinity).padding()
+            .background(LinearGradient(colors: [Color(red: 1, green: 0.85, blue: 0.47),
+                                                 Color(red: 0.85, green: 0.6, blue: 0.12)],
+                                       startPoint: .top, endPoint: .bottom))
+            .foregroundColor(Color(red: 0.14, green: 0.09, blue: 0.01))
+            .cornerRadius(16)
+            Spacer()
+        }
+        .padding(.horizontal, 22)
+        .onAppear { user = api.user }
+    }
+}
+
+struct HomeView: View {
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 12) {
+                    Color.clear.frame(height: 96)
+                    NavigationLink { CategoriesView(type: 0) } label: {
+                        GlassCard(icon: "📺", title: "القنوات", en: "CHANNELS")
+                    }
+                    NavigationLink { CategoriesView(type: 1) } label: {
+                        GlassCard(icon: "🎬", title: "أفلام", en: "MOVIES")
+                    }
+                    NavigationLink { CategoriesView(type: 2) } label: {
+                        GlassCard(icon: "📼", title: "مسلسلات", en: "SERIES")
+                    }
+                    NavigationLink { SettingsView() } label: {
+                        GlassCard(icon: "⚙️", title: "إعدادات", en: "SETTINGS")
+                    }
+                    NavigationLink { SearchView() } label: {
+                        GlassCard(icon: "🔍", title: "بحث", en: "SEARCH")
+                    }
+                }
+                .padding(.horizontal, 16).padding(.bottom, 28)
+            }
+            .background(Bg())
+            .navigationBarHidden(true)
+        }
+    }
+}
+
+let sectionNames = ["القنوات", "أفلام", "مسلسلات"]
+
+struct CategoriesView: View {
+    @EnvironmentObject var api: API
+    let type: Int
+    @State private var cats: [Category] = []
+    @State private var error: String?
+    @State private var loading = true
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                NavigationLink { ItemsView(type: type, title: "⭐ المفضلة", categoryId: nil, favoritesOnly: true) } label: {
+                    GlassCard(icon: "⭐", title: "المفضلة", en: "FAVORITES · \(api.favs(type).count)")
+                }
+                ForEach(cats) { c in
+                    NavigationLink { ItemsView(type: type, title: c.name, categoryId: c.id, favoritesOnly: false) } label: {
+                        GlassCard(icon: "🗂️", title: c.name)
+                    }
+                }
+                if loading { ProgressView().tint(gold).padding() }
+                if let error { Text(error).foregroundColor(.red.opacity(0.9)).padding() }
+            }
+            .padding(.horizontal, 16).padding(.vertical, 16)
+        }
+        .background(Bg())
+        .navigationTitle(sectionNames[type])
+        .task {
+            do { cats = try await api.categories(type) }
+            catch { self.error = error.localizedDescription }
+            loading = false
+        }
+    }
+}
+
+struct ItemCell: View {
+    @EnvironmentObject var api: API
+    let type: Int; let item: Item
+    @State private var fav = false
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            VStack(alignment: .leading, spacing: 0) {
+                AsyncImage(url: URL(string: item.icon)) { img in
+                    img.resizable().scaledToFill()
+                } placeholder: { Color(red: 0.08, green: 0.07, blue: 0.06) }
+                .frame(height: type == 0 ? 84 : 150).clipped()
+                Text(item.name).font(.system(size: 13)).lineLimit(2)
+                    .frame(minHeight: 40, alignment: .topLeading).padding(8)
+                    .foregroundColor(Color(red: 0.96, green: 0.92, blue: 0.82))
+            }
+            Button(fav ? "★" : "☆") { fav = api.toggleFav(type, item) }
+                .font(.system(size: 18)).foregroundColor(Color(red: 1, green: 0.85, blue: 0.47))
+                .frame(width: 34, height: 34).background(Color.black.opacity(0.55)).clipShape(Circle())
+                .padding(6)
+        }
+        .background(Color.black.opacity(0.6))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(gold.opacity(0.45)))
+        .onAppear { fav = api.isFav(type, item) }
+    }
+}
+
+struct ItemsView: View {
+    @EnvironmentObject var api: API
+    let type: Int; let title: String; let categoryId: String?; let favoritesOnly: Bool
+    @State private var items: [Item] = []
+    @State private var error: String?
+    @State private var loading = true
+    var body: some View {
+        ScrollView {
+            if loading { ProgressView().tint(gold).padding(.top, 60) }
+            else if let error { Text(error).foregroundColor(.red.opacity(0.9)).padding() }
+            else if items.isEmpty { Text("لا يوجد محتوى هنا").padding(.top, 60) }
+            else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)], spacing: 12) {
+                    ForEach(items.prefix(2000)) { item in
+                        NavigationLink {
+                            if type == 0, let url = api.playURL(0, item) {
+                                PlayerView(url: url, title: item.name, live: true)
+                            } else {
+                                DetailsView(type: type, item: item)
+                            }
+                        } label: { ItemCell(type: type, item: item) }
+                    }
+                }
+                .padding(16)
+            }
+        }
+        .background(Bg())
+        .navigationTitle(title)
+        .task {
+            if favoritesOnly { items = api.favs(type); loading = false; return }
+            do { items = try await api.streams(type, categoryId: categoryId) }
+            catch { self.error = error.localizedDescription }
+            loading = false
+        }
+    }
+}
+
+struct DetailsView: View {
+    @EnvironmentObject var api: API
+    let type: Int; let item: Item
+    @State private var info: [String: String] = [:]
+    @State private var episodes: [String: [Item]] = [:]
+    @State private var plot = ""
+    @State private var translated: String?
+    @State private var showOriginal = false
+    @State private var fav = false
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top, spacing: 16) {
+                    AsyncImage(url: URL(string: info["cover_big"] ?? info["movie_image"] ?? item.icon)) { img in
+                        img.resizable().scaledToFill()
+                    } placeholder: { Color.black.opacity(0.5) }
+                    .frame(width: 150, height: 220).clipped().cornerRadius(18)
+                    .overlay(RoundedRectangle(cornerRadius: 18).stroke(gold.opacity(0.6)))
+                    VStack(alignment: .leading, spacing: 8) {
+                        metaRow("السنة", info["releaseDate"] ?? info["releasedate"] ?? info["year"])
+                        metaRow("التقييم", info["rating"])
+                        metaRow("المدة", info["duration"])
+                        metaRow("النوع", info["genre"])
+                        metaRow("إخراج", info["director"])
+                        metaRow("طاقم", info["cast"])
+                    }
+                }
+                HStack(spacing: 10) {
+                    if type == 1, let url = api.playURL(1, item) {
+                        NavigationLink { PlayerView(url: url, title: item.name, live: false) } label: {
+                            Text("▶ تشغيل").font(.headline).frame(maxWidth: .infinity).padding()
+                                .background(LinearGradient(colors: [Color(red: 1, green: 0.85, blue: 0.47),
+                                                                     Color(red: 0.85, green: 0.6, blue: 0.12)],
+                                                           startPoint: .top, endPoint: .bottom))
+                                .foregroundColor(Color(red: 0.14, green: 0.09, blue: 0.01)).cornerRadius(16)
+                        }
+                    }
+                    Button(fav ? "★ مفضلة" : "☆ مفضلة") { fav = api.toggleFav(type, item) }
+                        .padding().background(Color.black.opacity(0.55)).cornerRadius(16)
+                        .overlay(RoundedRectangle(cornerRadius: 16).stroke(gold.opacity(0.7)))
+                        .foregroundColor(.white)
+                }
+                if !plot.isEmpty {
+                    Text(showOriginal ? plot : (translated ?? plot))
+                        .lineSpacing(6).padding(16)
+                        .background(Color.black.opacity(0.55)).cornerRadius(18)
+                        .overlay(RoundedRectangle(cornerRadius: 18).stroke(gold.opacity(0.35)))
+                    if translated != nil {
+                        Button(showOriginal ? "إظهار الترجمة" : "إظهار النص الأصلي") { showOriginal.toggle() }
+                            .foregroundColor(gold)
+                    }
+                }
+                ForEach(episodes.keys.sorted { (Int($0) ?? 0) < (Int($1) ?? 0) }, id: \.self) { season in
+                    Text("الموسم \(season)").font(.headline).foregroundColor(gold)
+                    ForEach(episodes[season] ?? []) { ep in
+                        if let url = api.playURL(2, ep) {
+                            NavigationLink { PlayerView(url: url, title: ep.name, live: false) } label: {
+                                GlassCard(icon: "▶", title: ep.f["title"] ?? ep.name)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .background(Bg())
+        .navigationTitle(item.name)
+        .onAppear { fav = api.isFav(type, item) }
+        .task { await load() }
+    }
+    @ViewBuilder func metaRow(_ k: String, _ v: String?) -> some View {
+        if let v, !v.isEmpty, v != "null" {
+            Text("\(k): \(v)").font(.system(size: 15)).foregroundColor(Color(red: 0.85, green: 0.78, blue: 0.6))
+        }
+    }
+    func load() async {
+        let id = type == 2 ? (item.f["series_id"] ?? "") : (item.f["stream_id"] ?? "")
+        guard let r = try? await api.info(type, id: id) else { return }
+        if let inf = r["info"] as? [String: Any] {
+            info = Item(inf).f
+            plot = info["plot"] ?? info["description"] ?? ""
+        }
+        if type == 2, let eps = r["episodes"] as? [String: Any] {
+            var out: [String: [Item]] = [:]
+            for (season, list) in eps {
+                out[season] = (list as? [[String: Any]] ?? []).map(Item.init)
+            }
+            episodes = out
+        }
+        if !plot.isEmpty {
+            translated = await Translator.toArabic(plot)
+        }
+    }
+}
+
+struct SearchView: View {
+    @EnvironmentObject var api: API
+    @State private var query = ""
+    @State private var catalogs: [[Item]] = [[], [], []]
+    @State private var loaded = [false, false, false]
+    func norm(_ s: String) -> String {
+        var v = s.lowercased()
+        for (a, b) in [("إ", "ا"), ("أ", "ا"), ("آ", "ا"), ("ة", "ه"), ("ى", "ي"), ("ـ", "")] {
+            v = v.replacingOccurrences(of: a, with: b)
+        }
+        return v
+    }
+    func hits(_ t: Int) -> [Item] {
+        let q = norm(query.trimmingCharacters(in: .whitespaces))
+        guard !q.isEmpty else { return [] }
+        return Array(catalogs[t].filter { norm($0.name).contains(q) }.prefix(60))
+    }
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                TextField("ابحث في القنوات والأفلام والمسلسلات…", text: $query)
+                    .padding().background(Color.black.opacity(0.62)).cornerRadius(16)
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(gold.opacity(0.6)))
+                if query.trimmingCharacters(in: .whitespaces).isEmpty {
+                    Text("اكتب حرفًا واحدًا وستظهر النتائج مباشرة").foregroundColor(gold.opacity(0.85))
+                } else {
+                    ForEach(0..<3, id: \.self) { t in
+                        if !hits(t).isEmpty {
+                            Text("\(["📺", "🎬", "📼"][t]) \(sectionNames[t])")
+                                .font(.headline).foregroundColor(gold)
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)], spacing: 12) {
+                                ForEach(hits(t)) { item in
+                                    NavigationLink {
+                                        if t == 0, let url = api.playURL(0, item) {
+                                            PlayerView(url: url, title: item.name, live: true)
+                                        } else {
+                                            DetailsView(type: t, item: item)
+                                        }
+                                    } label: { ItemCell(type: t, item: item) }
+                                }
+                            }
+                        }
+                    }
+                    if loaded.allSatisfy({ $0 }) && (0..<3).allSatisfy({ hits($0).isEmpty }) {
+                        Text("لا نتائج")
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .background(Bg())
+        .navigationTitle("بحث")
+        .task {
+            for t in 0..<3 {
+                catalogs[t] = (try? await api.streams(t, categoryId: nil)) ?? []
+                loaded[t] = true
+            }
+        }
+    }
+}
+
+struct SettingsView: View {
+    @EnvironmentObject var api: API
+    @State private var server = ""
+    @State private var msg: String?
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("المستخدم: \(api.user)")
+                    Text("السيرفر: \(api.server)")
+                    if let exp = api.account["exp_date"], let ts = Double(exp) {
+                        Text("الانتهاء: \(Date(timeIntervalSince1970: ts).formatted(date: .abbreviated, time: .omitted))")
+                    }
+                    Text("الحالة: \(api.account["status"] ?? "—")")
+                    Text("الاتصالات القصوى: \(api.account["max_connections"] ?? "—")")
+                }
+                .padding(16).background(Color.black.opacity(0.55)).cornerRadius(18)
+                .overlay(RoundedRectangle(cornerRadius: 18).stroke(gold.opacity(0.35)))
+                Text("إعدادات السيرفر").font(.headline).foregroundColor(gold)
+                TextField("السيرفر", text: $server)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .padding().background(Color.black.opacity(0.62)).cornerRadius(16)
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(gold.opacity(0.6)))
+                Button("حفظ السيرفر والتحقق") {
+                    Task {
+                        let old = api.server
+                        api.server = API.normServer(server)
+                        msg = "جاري التحقق…"
+                        do { try await api.auth(); api.save(); msg = "تم الحفظ ✓" }
+                        catch { api.server = old; msg = "فشل التحقق، رجع السيرفر السابق: \(error.localizedDescription)" }
+                    }
+                }
+                .frame(maxWidth: .infinity).padding()
+                .background(LinearGradient(colors: [Color(red: 1, green: 0.85, blue: 0.47),
+                                                     Color(red: 0.85, green: 0.6, blue: 0.12)],
+                                           startPoint: .top, endPoint: .bottom))
+                .foregroundColor(Color(red: 0.14, green: 0.09, blue: 0.01)).cornerRadius(16)
+                if let msg { Text(msg).foregroundColor(gold) }
+                Button("تسجيل الخروج") { api.logout() }
+                    .padding().background(Color.black.opacity(0.55)).cornerRadius(16)
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(gold.opacity(0.7)))
+                    .foregroundColor(.white)
+            }
+            .padding(16)
+        }
+        .background(Bg())
+        .navigationTitle("إعدادات")
+        .onAppear { server = api.server }
+    }
+}
