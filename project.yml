@@ -23,6 +23,8 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
           NSAllowsArbitraryLoadsInWebContent: true
+          NSAllowsArbitraryLoadsInMedia: true
+          NSAllowsLocalNetworking: true
         UIStatusBarStyle: UIStatusBarStyleLightContent
     settings:
       base:

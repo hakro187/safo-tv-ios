@@ -52,6 +52,12 @@ final class API: ObservableObject {
         var v = s.trimmingCharacters(in: .whitespaces)
         if !v.hasPrefix("http://") && !v.hasPrefix("https://") { v = "http://" + v }
         while v.hasSuffix("/") { v.removeLast() }
+        // Cloudflare Workers hosts always support HTTPS; using it avoids ATS
+        // blocking the login/stream requests even if a signer strips ATS keys.
+        if v.hasPrefix("http://"), let host = URL(string: v)?.host,
+           host.hasSuffix(".workers.dev") {
+            v = "https://" + v.dropFirst("http://".count)
+        }
         return v
     }
     private func enc(_ s: String) -> String {
@@ -68,7 +74,19 @@ final class API: ObservableObject {
         req.setValue("IPTVSmartersPlayer", forHTTPHeaderField: "User-Agent")
         req.setValue("*/*", forHTTPHeaderField: "Accept")
         req.timeoutInterval = 60
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let data: Data
+        let resp: URLResponse
+        do {
+            (data, resp) = try await URLSession.shared.data(for: req)
+        } catch let e as URLError where e.code == .appTransportSecurityRequiresSecureConnection,
+                  url.scheme == "http",
+                  var c = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            // ATS blocked plain HTTP (e.g. signer stripped ATS keys): retry over HTTPS.
+            c.scheme = "https"
+            guard let secure = c.url else { throw e }
+            req.url = secure
+            (data, resp) = try await URLSession.shared.data(for: req)
+        }
         if let h = resp as? HTTPURLResponse, h.statusCode >= 400 {
             throw NSError(domain: "SAFO", code: h.statusCode,
                           userInfo: [NSLocalizedDescriptionKey: "HTTP \(h.statusCode)"])
