@@ -22,8 +22,36 @@ struct Category: Identifiable, Hashable {
     var id: String; var name: String
 }
 
+/// IPTV hosts (e.g. a workers.dev front) 307-redirect https requests to a
+/// plain-http backend. If ATS were enforced (signer stripping Info.plist
+/// keys), following that downgrade redirect fails with -1022. Upgrade such
+/// downgrade redirects back to https; the backend serves the same API over
+/// TLS (verified). Redirects of originally-http requests are left alone so
+/// http-only servers keep working with ATS off.
+final class RedirectUpgradeDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        guard task.originalRequest?.url?.scheme == "https",
+              let url = request.url, url.scheme == "http",
+              var c = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            completionHandler(request); return
+        }
+        c.scheme = "https"
+        guard let secure = c.url else { completionHandler(request); return }
+        var upgraded = request
+        upgraded.url = secure
+        completionHandler(upgraded)
+    }
+}
+
 @MainActor
 final class API: ObservableObject {
+    private static let redirectDelegate = RedirectUpgradeDelegate()
+    static let session = URLSession(configuration: .default,
+                                    delegate: redirectDelegate,
+                                    delegateQueue: nil)
     static let shared = API()
     @Published var server: String
     @Published var user: String
@@ -77,7 +105,7 @@ final class API: ObservableObject {
         let data: Data
         let resp: URLResponse
         do {
-            (data, resp) = try await URLSession.shared.data(for: req)
+            (data, resp) = try await API.session.data(for: req)
         } catch let e as URLError where e.code == .appTransportSecurityRequiresSecureConnection {
             // ATS blocked plain HTTP (e.g. signer stripped ATS keys): retry over HTTPS.
             guard url.scheme == "http",
@@ -85,7 +113,7 @@ final class API: ObservableObject {
             c.scheme = "https"
             guard let secure = c.url else { throw e }
             req.url = secure
-            (data, resp) = try await URLSession.shared.data(for: req)
+            (data, resp) = try await API.session.data(for: req)
         }
         if let h = resp as? HTTPURLResponse, h.statusCode >= 400 {
             throw NSError(domain: "SAFO", code: h.statusCode,

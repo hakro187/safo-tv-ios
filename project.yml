@@ -20,11 +20,14 @@ targets:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+        # ONLY NSAllowsArbitraryLoads. Per Apple docs, on iOS 10+ its value is
+        # IGNORED (defaults NO) if NSAllowsArbitraryLoadsForMedia,
+        # NSAllowsArbitraryLoadsInWebContent or NSAllowsLocalNetworking is
+        # also present -- that combination caused the ATS login failure.
+        # IPTV servers redirect to plain http, so ATS must be fully off for
+        # URLSession, AsyncImage and AVPlayer alike.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
-          NSAllowsArbitraryLoadsInWebContent: true
-          NSAllowsArbitraryLoadsInMedia: true
-          NSAllowsLocalNetworking: true
         UIStatusBarStyle: UIStatusBarStyleLightContent
     settings:
       base:
