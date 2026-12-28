@@ -169,7 +169,7 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 // MARK: - Video surface with aspect modes
 
 final class VideoContainerView: UIView {
-    let videoView = UIView()
+    var videoView = UIView()
     weak var player: VLCMediaPlayer?
     var aspectMode = 0 { didSet { setNeedsLayout() } } // 0 fit, 1 fill, 2 stretch
     private var appliedRatio: String?
@@ -230,27 +230,34 @@ final class VideoContainerView: UIView {
         let work = DispatchWorkItem { [weak self] in
             guard let self, let player = self.player, self.window != nil,
                   player.media != nil else { return }
-            self.videoView.frame = self.boundsForAspect()
-            // Detach and reattach across a run-loop turn so libVLC tears
-            // down and recreates its vout at the new size.
-            player.drawable = nil
-            DispatchQueue.main.async { [weak self] in
-                guard let self, let player = self.player, self.window != nil,
-                      player.media != nil else { return }
-                player.drawable = self.videoView
-                player.scaleFactor = 0
+            // Reattaching the SAME view does not recreate libVLC's vout:
+            // picture stays frozen at the old size while audio continues
+            // (known MobileVLCKit rotation/black-screen behaviour). Swap
+            // in a FRESH drawable view and bounce pause/play so libVLC
+            // builds a new vout at the landscape bounds.
+            let wasPlaying = player.isPlaying
+            let fresh = UIView()
+            fresh.backgroundColor = .black
+            fresh.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            fresh.frame = self.videoView.frame
+            self.addSubview(fresh)
+            player.drawable = fresh
+            self.videoView.removeFromSuperview()
+            self.videoView = fresh
+            self.setNeedsLayout(); self.layoutIfNeeded()
+            player.scaleFactor = 0
+            if wasPlaying {
+                player.pause()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                    guard let self, self.window != nil else { return }
+                    self.player?.play()
+                }
             }
         }
         drawableResetWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
-    private func boundsForAspect() -> CGRect {
-        // Re-run the same sizing layoutSubviews applies.
-        setNeedsLayout()
-        layoutIfNeeded()
-        return videoView.frame
-    }
 
     private func applyRatio(_ ratio: String?) {
         guard appliedRatio != ratio else { return }
@@ -444,10 +451,16 @@ struct PlayerView: View {
                     .cornerRadius(16).padding()
                 }
             }
-            .frame(width: geo.size.width, height: geo.size.height)
-            // Rotation: bring the controls back so they are never "gone"
-            // in landscape (auto-hide had already fired in portrait).
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onChange(of: geo.size) { _ in showControls() }
+            .onReceive(NotificationCenter.default.publisher(
+                for: UIDevice.orientationDidChangeNotification)) { _ in
+                // GeometryReader size change alone did not reliably
+                // re-show controls on rotation; force it, and again
+                // after the rotation animation settles.
+                showControls()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { showControls() }
+            }
         }
         .statusBarHidden(true)
         .navigationBarBackButtonHidden(true)
@@ -490,8 +503,8 @@ struct PlayerView: View {
                     showControls()
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, landscape ? 6 : 10)
+            .padding(.horizontal, 20)
+            .padding(.top, landscape ? 14 : 22)
             .padding(.bottom, landscape ? 6 : 10)
             .background(LinearGradient(colors: [.black.opacity(0.75), .clear],
                                        startPoint: .top, endPoint: .bottom))
@@ -549,7 +562,7 @@ struct PlayerView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, landscape ? 4 : 8)
-            .padding(.bottom, landscape ? 6 : 12)
+            .padding(.bottom, landscape ? 14 : 24)
             .background(LinearGradient(colors: [.clear, .black.opacity(0.8)],
                                        startPoint: .top, endPoint: .bottom))
         }
