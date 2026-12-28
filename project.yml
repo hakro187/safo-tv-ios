@@ -13,6 +13,7 @@ targets:
       path: SAFOTV/Info.plist
       properties:
         CFBundleDisplayName: SAFO TV
+        CFBundleIconName: AppIcon
         UILaunchStoryboardName: ""
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
