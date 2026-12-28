@@ -14,11 +14,22 @@ targets:
       properties:
         CFBundleDisplayName: SAFO TV
         CFBundleIconName: AppIcon
-        UILaunchStoryboardName: ""
+        # A real launch screen declaration is REQUIRED for the scene to
+        # resize/rotate correctly: built with the iOS 27 SDK, an empty
+        # UILaunchStoryboardName left the window stuck at portrait size
+        # on rotation (picture/controls disappeared in BOTH players).
+        # Empty UILaunchScreen dict = system background, iOS 14+.
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         # ONLY NSAllowsArbitraryLoads. Per Apple docs, on iOS 10+ its value is

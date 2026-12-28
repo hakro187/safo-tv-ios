@@ -25,6 +25,7 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var lastTimeMs: Double = -1
     private var lastAdvanceAt = Date.distantPast
     private var stallTimer: Timer?
+    private var pendingSeek: Double?
 
     override init() {
         super.init()
@@ -53,6 +54,28 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         player.media = media
         player.rate = 1
         player.play()
+    }
+
+    /// Rotation: libVLC vout does not recover from bounds change by
+    /// reattaching drawables (picture frozen/gone, audio continues).
+    /// Full media restart at the same position forces a fresh vout.
+    func restartPreservingPosition() {
+        guard !isStopping, player.media != nil else { return }
+        let pos = current
+        let url = (triedFallback ? fallbackURL : primaryURL) ?? primaryURL
+        guard let url else { return }
+        pendingSeek = duration > 0 && pos > 2 ? pos : nil
+        // Sequence after stop: an immediate reload can be cancelled by
+        // libVLC's asynchronous stop. isStopping also suppresses the
+        // .stopped delegate fallback during the restart. Live streams
+        // rejoin at the live edge (no seekable position to preserve).
+        isStopping = true
+        player.stop()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self else { return }
+            self.isStopping = false
+            self.load(url)
+        }
     }
 
     func retry() {
@@ -101,6 +124,10 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             case .playing:
                 self.playing = true
                 self.buffering = false
+                if let seek = self.pendingSeek {
+                    self.pendingSeek = nil
+                    self.seek(to: seek)
+                }
             case .paused:
                 self.playing = false
                 self.buffering = false
@@ -172,6 +199,7 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 final class VideoContainerView: UIView {
     var videoView = UIView()
     weak var player: VLCMediaPlayer?
+    var onBoundsChanged: (() -> Void)?
     var aspectMode = 0 { didSet { setNeedsLayout() } } // 0 fit, 1 fill, 2 stretch
     private var appliedRatio: String?
     private var lastBoundsSize: CGSize = .zero
@@ -247,13 +275,10 @@ final class VideoContainerView: UIView {
             self.videoView = fresh
             self.setNeedsLayout(); self.layoutIfNeeded()
             player.scaleFactor = 0
-            if wasPlaying {
-                player.pause()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                    guard let self, self.window != nil else { return }
-                    self.player?.play()
-                }
-            }
+            _ = wasPlaying
+            // Fresh drawable alone was not enough on device; restart the
+            // media so libVLC builds a brand-new vout at the new bounds.
+            self.onBoundsChanged?()
         }
         drawableResetWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
@@ -278,6 +303,7 @@ struct VideoSurface: UIViewRepresentable {
     func makeUIView(context: Context) -> VideoContainerView {
         let v = VideoContainerView()
         v.player = controller.player
+        v.onBoundsChanged = { [weak controller] in controller?.restartPreservingPosition() }
         controller.player.drawable = v.videoView
         v.aspectMode = aspectMode
         return v
@@ -592,7 +618,7 @@ struct VLCPlayerView: View {
 struct AVPlayerScreen: UIViewControllerRepresentable {
     let url: URL
     let live: Bool
-    var onFailure: () -> Void
+    var onFailure: (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(onFailure: onFailure) }
 
@@ -615,6 +641,23 @@ struct AVPlayerScreen: UIViewControllerRepresentable {
         // Native fullscreen: Apple owns rotation, seek bar, skip buttons.
         vc.entersFullScreenWhenPlaybackBegins = true
         vc.exitsFullScreenWhenPlaybackEnds = false
+        // Diagnostic badge: which engine is actually playing. Lives in
+        // contentOverlayView so it survives native fullscreen/rotation.
+        if let overlay = vc.contentOverlayView {
+            let badge = UILabel()
+            badge.text = "  المشغل: آبل  "
+            badge.font = .boldSystemFont(ofSize: 13)
+            badge.textColor = .yellow
+            badge.backgroundColor = UIColor.black.withAlphaComponent(0.6)
+            badge.layer.cornerRadius = 8
+            badge.clipsToBounds = true
+            badge.translatesAutoresizingMaskIntoConstraints = false
+            overlay.addSubview(badge)
+            NSLayoutConstraint.activate([
+                badge.topAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.topAnchor, constant: 10),
+                badge.leadingAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.leadingAnchor, constant: 12)
+            ])
+        }
         context.coordinator.viewController = vc
         context.coordinator.attach(player: player, item: item, live: live)
         player.play()
@@ -633,7 +676,7 @@ struct AVPlayerScreen: UIViewControllerRepresentable {
     }
 
     final class Coordinator: NSObject, AVPlayerViewControllerDelegate {
-        var onFailure: () -> Void
+        var onFailure: (String) -> Void
         private var fired = false
         private var observations: [NSKeyValueObservation] = []
         private var timeObserver: Any?
@@ -643,6 +686,7 @@ struct AVPlayerScreen: UIViewControllerRepresentable {
         weak var viewController: AVPlayerViewController?
         private var isFullScreen = false
         private var pendingFailure = false
+        private var pendingReason = ""
 
         func playerViewController(_ playerViewController: AVPlayerViewController,
                                   willBeginFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator) {
@@ -653,20 +697,25 @@ struct AVPlayerScreen: UIViewControllerRepresentable {
             isFullScreen = false
             if pendingFailure {
                 pendingFailure = false
-                onFailure()
+                onFailure(pendingReason)
             }
         }
 
-        init(onFailure: @escaping () -> Void) { self.onFailure = onFailure }
+        init(onFailure: @escaping (String) -> Void) { self.onFailure = onFailure }
 
         func attach(player: AVPlayer, item: AVPlayerItem, live: Bool) {
             self.player = player
             startedAt = Date()
             observations.append(item.observe(\.status, options: [.new]) { [weak self] item, _ in
                 guard let self else { return }
-                if item.status == .failed { self.fire() }
-                if item.status == .readyToPlay {
-                    // Definitive audio-only: tracks loaded, none is video.
+                if item.status == .failed { self.fire("فشل تحميل آبل") }
+                if item.status == .readyToPlay, !live {
+                    // Definitive audio-only for FILE assets (mp4 etc.):
+                    // tracks loaded, none is video. NEVER apply this to
+                    // HLS: AVURLAsset.tracks is always empty for .m3u8
+                    // playlists, which made every live channel switch to
+                    // VLC instantly (v4 rotation bug persisted). Live is
+                    // judged by presentationSize in the watchdog below.
                     let asset = item.asset
                     asset.loadValuesAsynchronously(forKeys: ["tracks"]) {
                         DispatchQueue.main.async {
@@ -674,14 +723,14 @@ struct AVPlayerScreen: UIViewControllerRepresentable {
                             guard asset.statusOfValue(forKey: "tracks", error: &error) == .loaded
                             else { return }  // not loaded yet: watchdog decides
                             if asset.tracks(withMediaType: .video).isEmpty {
-                                self.fire()  // loaded, definitively audio-only
+                                self.fire("آبل: صوت بدون صورة")
                             }
                         }
                     }
                 }
             })
             observations.append(player.observe(\.currentItem, options: [.new]) { [weak self] player, _ in
-                if player.currentItem == nil { self?.fire() }
+                if player.currentItem == nil { self?.fire("آبل: لا يوجد عنصر") }
             })
             // Audio-only / stall watchdog: if time advances for a while
             // but no picture ever appears, or nothing starts at all,
@@ -698,9 +747,9 @@ struct AVPlayerScreen: UIViewControllerRepresentable {
                 let elapsed = Date().timeIntervalSince(self.startedAt)
                 let playing = player.rate > 0 && time.seconds > 5
                 if playing && elapsed > 12 && !self.sawVideo {
-                    self.fire()          // sound but no picture
+                    self.fire("آبل: صوت بدون صورة")
                 } else if elapsed > 30 && time.seconds < 1 {
-                    self.fire()          // never started
+                    self.fire("آبل: ما بدأ التشغيل")
                 }
             }
         }
@@ -714,7 +763,7 @@ struct AVPlayerScreen: UIViewControllerRepresentable {
             timeObserver = nil
         }
 
-        private func fire() {
+        private func fire(_ reason: String) {
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.fired else { return }
                 self.fired = true
@@ -724,9 +773,10 @@ struct AVPlayerScreen: UIViewControllerRepresentable {
                     // delegate callback then performs the switch. If the
                     // dismiss is ignored, switch when safo exits manually.
                     self.pendingFailure = true
+                    self.pendingReason = reason
                     self.viewController?.dismiss(animated: true)
                 } else {
-                    self.onFailure()
+                    self.onFailure(reason)
                 }
             }
         }
@@ -749,6 +799,7 @@ struct PlayerView: View {
     }
     @State private var engine: Engine
     @State private var autoSwitched = false
+    @State private var switchReason = ""
 
     /// URL AVPlayer can attempt, or nil if the container is VLC-only.
     private var appleURL: URL? {
@@ -772,8 +823,9 @@ struct PlayerView: View {
         ZStack {
             Color.black.ignoresSafeArea()
             if engine == .apple, let appleURL {
-                AVPlayerScreen(url: appleURL, live: live) {
+                AVPlayerScreen(url: appleURL, live: live) { reason in
                     autoSwitched = true
+                    switchReason = reason
                     engine = .vlc
                 }
                 .ignoresSafeArea()
@@ -800,9 +852,9 @@ struct PlayerView: View {
                     onSwitchToAV: appleURL == nil ? nil : { engine = .apple },
                     url: live ? (PlayerView.replacingExtension(of: url, with: "ts") ?? url) : url,
                     title: title, live: live)
-                if autoSwitched {
+                if true {
                     VStack {
-                        Text("مشغل آبل ما قدر يشغّلها، بدّلنا لـVLC تلقائيًا")
+                        Text(autoSwitched ? "المشغل: VLC — \(switchReason)" : "المشغل: VLC")
                             .font(.footnote).foregroundColor(.yellow)
                             .padding(.horizontal, 12).padding(.vertical, 6)
                             .background(Color.black.opacity(0.65))
