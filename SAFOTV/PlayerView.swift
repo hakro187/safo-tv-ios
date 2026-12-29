@@ -15,6 +15,9 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     @Published var current: Double = 0      // seconds
     @Published var duration: Double = 0     // seconds, 0 for live/unknown
     @Published var failed = false
+    /// Display aspect (w/h) of the playing video, 16:9 until known.
+    /// Drives exact-fit canvas scaling in VLCPlayerView (v11).
+    @Published var videoAspect: Double = 16.0 / 9.0
     private var fallbackURL: URL?
     private var triedFallback = false
     private var primaryURL: URL?
@@ -142,6 +145,11 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             duration = Double(len) / 1000
         }
         playing = player.isPlaying
+        let vs = player.videoSize
+        if vs.width > 0, vs.height > 0 {
+            let a = Double(vs.width / vs.height)
+            if abs(a - videoAspect) > 0.01 { videoAspect = a }
+        }
         if ms > lastTimeMs + 100 || ms < lastTimeMs - 1000 {
             // Advanced, or seeked backwards: either way playback is alive.
             lastTimeMs = ms
@@ -318,7 +326,7 @@ struct VLCPlayerView: View {
     let live: Bool
 
     @StateObject private var ctl = VLCController()
-    @State private var aspect = 1 // v10: fill screen from the start, no manual tap
+    @State private var aspect = 0 // v11: exact-fit default, no cropping (fill/stretch manual only)
     @State private var indicator = ""
     @State private var controlsVisible = true
     @State private var scrubbing = false
@@ -381,12 +389,27 @@ struct VLCPlayerView: View {
             ZStack {
                 Color.black.ignoresSafeArea()
                 // Video canvas: CONSTANT long x short bounds for the
-                // whole playback. Portrait: scaled to fit width.
-                // Landscape: rotated ±90 so it fills the screen.
+                // whole playback (drawable never resizes on rotation).
+                // libVLC aspect-fits the picture INSIDE this canvas, so
+                // a 16:9 live picture is pillarboxed to short*16/9 wide
+                // inside the ~2.16:1 canvas. v10 scaled the canvas by
+                // short/long in portrait, making that picture small
+                // (not full width), and its fill default cropped the
+                // picture beyond the screen edges in landscape.
+                // v11 exact-fit: portrait scale makes the FITTED
+                // picture exactly screen-width (canvas black overflow
+                // is clipped, picture itself stays inside bounds);
+                // landscape scale 1 = picture fitted inside the full
+                // screen rect, nothing cropped or outside. Fill/stretch
+                // (manual only) cover the canvas, so short/long there.
+                let fittedPictureWidth = min(longSide, shortSide * ctl.videoAspect)
+                let portraitScale = aspect == 0
+                    ? shortSide / fittedPictureWidth
+                    : shortSide / longSide
                 VideoSurface(controller: ctl, aspectMode: aspect)
                     .frame(width: longSide, height: shortSide)
                     .rotationEffect(.degrees(surfaceAngle))
-                    .scaleEffect(isLandscape ? 1 : shortSide / longSide)
+                    .scaleEffect(isLandscape ? 1 : portraitScale)
                 // Gestures + controls rotate with the surface; their
                 // frame swaps dimensions (they are not the drawable),
                 // so left/right halves stay correct in both poses.
