@@ -48,98 +48,23 @@ struct Bg: View {
     }
 }
 
-/// Realistic honey flowing over a card's top frame (v9, approved
-/// mockup): a glossy pool along the top border with a few elegant
-/// drips of varying lengths. Drawn as one smooth path so the honey
-/// reads as a single liquid mass, not separate capsules. Drip
-/// positions vary per card via `seed` (title hash) like the mockup.
-struct HoneyDrips: View {
+/// Realistic honey flowing over a card's top frame (v10, approved
+/// mockup): a photographic honey-drip strip (transparent PNG asset,
+/// generated for this app) laid over the card's top border — glossy
+/// pool with elegant drips of varying lengths and droplet tips.
+/// Two mirrored variants alternate per card like the mockup.
+struct HoneyDripStrip: View {
     var seed: Int = 0
-
-    private var honey: LinearGradient {
-        LinearGradient(colors: [Color(red: 1, green: 0.88, blue: 0.50),
-                                Color(red: 0.98, green: 0.72, blue: 0.16),
-                                Color(red: 0.88, green: 0.55, blue: 0.06),
-                                Color(red: 0.72, green: 0.42, blue: 0.03)],
-                       startPoint: .top, endPoint: .bottom)
-    }
-
-    // Deterministic pseudo-random from seed + index (stable per card).
-    private func rnd(_ i: Int) -> CGFloat {
-        var x = UInt64(bitPattern: Int64(seed &* 2654435761 &+ i &* 40503 &+ 12345))
-        x ^= x >> 13; x &*= 0x5bd1e995; x ^= x >> 15
-        return CGFloat(x % 1000) / 1000
-    }
-
     var body: some View {
         GeometryReader { geo in
-            let w = geo.size.width
-            // 4 drips: (x fraction, length, half-width), varied by seed.
-            let base: [CGFloat] = [0.16, 0.42, 0.66, 0.88]
-            let drips: [(CGFloat, CGFloat, CGFloat)] = base.enumerated().map { i, bx in
-                (bx + (rnd(i) - 0.5) * 0.10,
-                 16 + rnd(i + 10) * 22,
-                 7 + rnd(i + 20) * 5)
-            }
-            ZStack(alignment: .topLeading) {
-                HoneyPath(drips: drips).fill(honey)
-                // Gloss: bright specular streak along the pool top.
-                HoneyPath(drips: drips)
-                    .stroke(Color.white.opacity(0.55), lineWidth: 1.6)
-                    .offset(y: 1.2)
-                    .mask(LinearGradient(colors: [.white, .clear],
-                                         startPoint: .top, endPoint: .bottom)
-                        .frame(height: 16))
-                // Droplet bulbs + gloss dots at drip tips.
-                ForEach(Array(drips.enumerated()), id: \.offset) { _, d in
-                    Circle().fill(honey)
-                        .frame(width: d.2 * 1.7, height: d.2 * 1.7)
-                        .position(x: w * d.0, y: 9 + d.1)
-                    Circle().fill(Color.white.opacity(0.65))
-                        .frame(width: 3, height: 3)
-                        .position(x: w * d.0 - d.2 * 0.35, y: 6 + d.1)
-                }
-            }
+            Image(seed % 2 == 0 ? "honeydrip" : "honeydrip2")
+                .resizable()
+                .frame(width: geo.size.width, height: 58)
+                .offset(y: -3)
+                .shadow(color: Color(red: 0.85, green: 0.5, blue: 0.05).opacity(0.45),
+                        radius: 5, y: 3)
         }
-        .frame(height: 52)
-        .opacity(0.97)
-    }
-}
-
-/// One liquid shape: pool band across the top, bottom edge dipping
-/// into smooth drip tongues at the given positions.
-struct HoneyPath: Shape {
-    var drips: [(CGFloat, CGFloat, CGFloat)] // (x fraction, length, half-width)
-    func path(in rect: CGRect) -> Path {
-        let w = rect.width
-        let pool: CGFloat = 9 // pool thickness at the border
-        var p = Path()
-        p.move(to: CGPoint(x: 0, y: 0))
-        p.addLine(to: CGPoint(x: w, y: 0))
-        p.addLine(to: CGPoint(x: w, y: pool))
-        // Walk right-to-left along the pool's bottom edge, bulging
-        // down into a rounded tongue at each drip.
-        let sorted = drips.sorted { $0.0 > $1.0 }
-        var cursor = w
-        for d in sorted {
-            let cx = w * d.0, len = d.1, hw = d.2
-            let right = cx + hw * 1.9, left = cx - hw * 1.9
-            p.addCurve(to: CGPoint(x: right, y: pool),
-                       control1: CGPoint(x: cursor - (cursor - right) * 0.4, y: pool + 2.5),
-                       control2: CGPoint(x: right + hw, y: pool + 1))
-            p.addCurve(to: CGPoint(x: cx, y: pool + len),
-                       control1: CGPoint(x: cx + hw, y: pool + len * 0.45),
-                       control2: CGPoint(x: cx + hw * 0.85, y: pool + len * 0.9))
-            p.addCurve(to: CGPoint(x: left, y: pool),
-                       control1: CGPoint(x: cx - hw * 0.85, y: pool + len * 0.9),
-                       control2: CGPoint(x: cx - hw, y: pool + len * 0.45))
-            cursor = left
-        }
-        p.addCurve(to: CGPoint(x: 0, y: pool),
-                   control1: CGPoint(x: cursor * 0.6, y: pool + 2.5),
-                   control2: CGPoint(x: cursor * 0.3, y: pool + 1))
-        p.closeSubpath()
-        return p
+        .frame(height: 58)
     }
 }
 
@@ -173,12 +98,11 @@ struct GlassCard: View {
                                             Color.black.opacity(0.52)],
                                    startPoint: .topLeading, endPoint: .bottomTrailing))
         .overlay(alignment: .top) {
-            // Honey dripping around the card frame (v8): a glossy
-            // honey band along the top border with drips of varying
-            // lengths hanging down, longest near the sides so text
-            // and icons stay clear. Overlay only: no layout shift,
-            // hit testing untouched.
-            HoneyDrips(seed: title.hashValue).allowsHitTesting(false)
+            // Honey dripping around the card frame (v10): photographic
+            // honey strip over the top border, matching the approved
+            // mockup. Overlay only: no layout shift, hit testing
+            // untouched, text/icons stay clear below the drips.
+            HoneyDripStrip(seed: title.hashValue).allowsHitTesting(false)
         }
         .clipShape(RoundedRectangle(cornerRadius: 22))
         .overlay(RoundedRectangle(cornerRadius: 22).stroke(gold.opacity(0.75), lineWidth: 1))
@@ -219,9 +143,9 @@ struct LoginView: View {
     var body: some View {
         ScrollView {
         VStack(spacing: 14) {
-            Spacer(minLength: 12)
-            Text("SAFO TV").font(.system(size: 40, weight: .bold)).tracking(3).foregroundColor(gold)
-            Text("honey").foregroundColor(gold.opacity(0.85))
+            // No logo text here: the background already carries the
+            // honey SAFO TV logo at the top (v10: duplicate removed).
+            Color.clear.frame(height: 150)
             if let error { Text(error).foregroundColor(.red.opacity(0.9)).multilineTextAlignment(.center) }
             TextField("السيرفر (مثال: http://host)", text: $server)
                 .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)

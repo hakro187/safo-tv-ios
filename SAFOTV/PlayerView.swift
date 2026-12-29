@@ -318,7 +318,7 @@ struct VLCPlayerView: View {
     let live: Bool
 
     @StateObject private var ctl = VLCController()
-    @State private var aspect = 0
+    @State private var aspect = 1 // v10: fill screen from the start, no manual tap
     @State private var indicator = ""
     @State private var controlsVisible = true
     @State private var scrubbing = false
@@ -363,8 +363,8 @@ struct VLCPlayerView: View {
     private func applyDeviceOrientation(_ o: UIDeviceOrientation) {
         let target: Double
         switch o {
-        case .landscapeLeft: target = -90   // device top points left
-        case .landscapeRight: target = 90   // device top points right
+        case .landscapeLeft: target = 90    // v10: signs flipped — v9 picture was upside down both ways
+        case .landscapeRight: target = -90
         case .portrait: target = 0
         default: return // face up/down, upside down: keep current
         }
