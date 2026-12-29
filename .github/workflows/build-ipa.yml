@@ -11,11 +11,15 @@ jobs:
         run: brew install xcodegen
       - name: Generate project
         run: xcodegen generate
+      - name: Install pods (MobileVLCKit)
+        run: |
+          which pod || gem install cocoapods
+          pod install
       - name: Build unsigned .app
         run: |
-          xcodebuild -project SAFOTV.xcodeproj -scheme SAFOTV -configuration Release \
+          xcodebuild -workspace SAFOTV.xcworkspace -scheme SAFOTV -configuration Release \
             -sdk iphoneos -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
       - name: Package unsigned IPA
         run: |
           APP=$(find build -name "SAFOTV.app" -path "*Release-iphoneos*" | head -1)
