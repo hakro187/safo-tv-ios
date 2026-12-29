@@ -56,11 +56,8 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         player.play()
     }
 
-    // Rotation NEVER stops/restarts media (v8): the video surface swaps
-    // in a fresh drawable at the new bounds and libVLC reattaches its
-    // vout while playback continues. The old restartPreservingPosition
-    // path (stop + reload + resume) is deleted, not just bypassed, so
-    // no bounds change can ever restart the stream again.
+    // Rotation NEVER stops/restarts media and never touches the
+    // drawable (v9 transform rotation, see VLCPlayerView).
     func retry() {
         if let primaryURL { triedFallback = false; load(primaryURL) }
     }
@@ -181,8 +178,6 @@ final class VideoContainerView: UIView {
     var aspectMode = 0 { didSet { setNeedsLayout() } } // 0 fit, 1 fill, 2 stretch
     private var appliedRatio: String?
     private var ratioStorage: NSString?
-    private var lastBoundsSize: CGSize = .zero
-    private var drawableResetWork: DispatchWorkItem?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -217,15 +212,10 @@ final class VideoContainerView: UIView {
             videoView.frame = b
             applyRatio(nil)
         }
-        // On rotation, swap in a fresh drawable at the new bounds so
-        // libVLC builds a new vout sized for landscape/portrait WITHOUT
-        // stopping the media. Debounce so it fires once the rotation
-        // animation settles, not on every layout pass.
-        if b.size != lastBoundsSize {
-            let firstLayout = lastBoundsSize == .zero
-            lastBoundsSize = b.size
-            if !firstLayout { scheduleDrawableReset() }
-        }
+        // v9: NO drawable swap and NO bounds change on rotation. The
+        // interface stays portrait and the surface rotates by
+        // transform, so this view's bounds are constant for the whole
+        // playback (live, movies, series alike).
         // Keep VLC's own subview glued to videoView whatever it installed.
         for sub in videoView.subviews {
             sub.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -233,34 +223,6 @@ final class VideoContainerView: UIView {
         }
     }
 
-    private func scheduleDrawableReset() {
-        drawableResetWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, let player = self.player, self.window != nil,
-                  player.media != nil else { return }
-            // Reattaching the SAME view does not recreate libVLC's vout.
-            // Swap in a FRESH drawable view; assigning player.drawable
-            // reattaches the vout to the new view while the input keeps
-            // playing (no stop, no reload, no position loss). The v3
-            // frozen-picture report predates the v6 rotation audit
-            // (launch-screen + orientation-interference fixes), which
-            // removed the other causes of rotation freeze.
-            let fresh = UIView()
-            fresh.backgroundColor = .black
-            fresh.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            fresh.frame = self.videoView.frame
-            self.addSubview(fresh)
-            player.drawable = fresh
-            self.videoView.removeFromSuperview()
-            self.videoView = fresh
-            self.setNeedsLayout(); self.layoutIfNeeded()
-            player.scaleFactor = 0
-            self.appliedRatio = nil
-            self.setNeedsLayout()
-        }
-        drawableResetWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
-    }
 
 
     private func applyRatio(_ ratio: String?) {
@@ -348,6 +310,7 @@ struct GestureOverlay: UIViewRepresentable {
 
 struct VLCPlayerView: View {
     var onSwitchToAV: (() -> Void)? = nil
+    var badgeText: String = "المشغل: VLC"
     @EnvironmentObject var api: API
     @Environment(\.dismiss) var dismiss
     let url: URL
@@ -361,7 +324,13 @@ struct VLCPlayerView: View {
     @State private var scrubbing = false
     @State private var scrubValue: Double = 0
     @State private var hideWork: DispatchWorkItem?
+    // Physical device orientation drives the surface transform (v9).
+    // The interface itself stays portrait (OrientationLock), so the
+    // libVLC drawable bounds NEVER change on rotation — for live,
+    // movies and series alike. Angle 0 = portrait, ±90 = landscape.
+    @State private var surfaceAngle: Double = 0
 
+    private var isLandscape: Bool { surfaceAngle != 0 }
     private var aspectName: String { ["⛶ ملاءمة", "⛶ ملء", "⛶ تمدد"][aspect] }
 
     private func fmt(_ s: Double) -> String {
@@ -391,62 +360,87 @@ struct VLCPlayerView: View {
         scheduleHide()
     }
 
+    private func applyDeviceOrientation(_ o: UIDeviceOrientation) {
+        let target: Double
+        switch o {
+        case .landscapeLeft: target = -90   // device top points left
+        case .landscapeRight: target = 90   // device top points right
+        case .portrait: target = 0
+        default: return // face up/down, upside down: keep current
+        }
+        guard target != surfaceAngle else { return }
+        withAnimation(.easeInOut(duration: 0.35)) { surfaceAngle = target }
+        showControls()
+    }
 
     var body: some View {
-        // Only the video/gesture layers ignore the safe area. The controls
-        // live INSIDE it: previously the whole GeometryReader ignored the
-        // safe area inside a NavigationStack, so the stack overflowed the
-        // screen symmetrically (top bar above, seek bar below) and
-        // geo.safeAreaInsets read as zero.
         GeometryReader { geo in
-            let landscape = geo.size.width > geo.size.height
+            // Interface is locked portrait: geo is short x long.
+            let shortSide = min(geo.size.width, geo.size.height)
+            let longSide = max(geo.size.width, geo.size.height)
             ZStack {
                 Color.black.ignoresSafeArea()
+                // Video canvas: CONSTANT long x short bounds for the
+                // whole playback. Portrait: scaled to fit width.
+                // Landscape: rotated ±90 so it fills the screen.
                 VideoSurface(controller: ctl, aspectMode: aspect)
-                    .ignoresSafeArea()
-                GestureOverlay(
-                    onSingleTap: { controlsVisible ? (controlsVisible = false) : showControls() },
-                    onDoubleTapLeft: { ctl.seekBy(-10); showIndicator("⏪ 10"); showControls() },
-                    onDoubleTapRight: { ctl.seekBy(10); showIndicator("⏩ 10"); showControls() },
-                    onLongPressRight: { pressing in
-                        if pressing { ctl.setRate(1.5); showIndicator("1.5x ⏩") }
-                        else { ctl.setRate(1); showIndicator("1x") }
-                    }
-                )
-                .ignoresSafeArea()
-                if ctl.buffering && !ctl.failed {
-                    ProgressView().tint(.yellow).scaleEffect(1.6)
-                        .allowsHitTesting(false)
-                }
-                if !indicator.isEmpty {
-                    Text(indicator).font(.system(size: 40, weight: .bold))
-                        .foregroundColor(.yellow).shadow(radius: 8)
-                        .allowsHitTesting(false)
-                }
-                if controlsVisible {
-                    controls(landscape: landscape)
-                }
-                if ctl.failed {
-                    VStack(spacing: 12) {
-                        Text("تعذر التشغيل").bold()
-                        Text(api.mask(url)).font(.footnote).multilineTextAlignment(.center)
-                        HStack(spacing: 12) {
-                            Button("إعادة المحاولة") { ctl.retry() }
-                            Button("رجوع") { dismiss() }
+                    .frame(width: longSide, height: shortSide)
+                    .rotationEffect(.degrees(surfaceAngle))
+                    .scaleEffect(isLandscape ? 1 : shortSide / longSide)
+                // Gestures + controls rotate with the surface; their
+                // frame swaps dimensions (they are not the drawable),
+                // so left/right halves stay correct in both poses.
+                ZStack {
+                    GestureOverlay(
+                        onSingleTap: { controlsVisible ? (controlsVisible = false) : showControls() },
+                        onDoubleTapLeft: { ctl.seekBy(-10); showIndicator("⏪ 10"); showControls() },
+                        onDoubleTapRight: { ctl.seekBy(10); showIndicator("⏩ 10"); showControls() },
+                        onLongPressRight: { pressing in
+                            if pressing { ctl.setRate(1.5); showIndicator("1.5x ⏩") }
+                            else { ctl.setRate(1); showIndicator("1x") }
                         }
+                    )
+                    if ctl.buffering && !ctl.failed {
+                        ProgressView().tint(.yellow).scaleEffect(1.6)
+                            .allowsHitTesting(false)
                     }
-                    .foregroundColor(.white)
-                    .padding().background(Color(red: 0.16, green: 0.04, blue: 0.03).opacity(0.95))
-                    .cornerRadius(16).padding()
+                    if !indicator.isEmpty {
+                        Text(indicator).font(.system(size: 40, weight: .bold))
+                            .foregroundColor(.yellow).shadow(radius: 8)
+                            .allowsHitTesting(false)
+                    }
+                    if controlsVisible {
+                        controls(landscape: isLandscape)
+                    }
+                    if ctl.failed {
+                        VStack(spacing: 12) {
+                            Text("تعذر التشغيل").bold()
+                            Text(api.mask(url)).font(.footnote).multilineTextAlignment(.center)
+                            HStack(spacing: 12) {
+                                Button("إعادة المحاولة") { ctl.retry() }
+                                Button("رجوع") { dismiss() }
+                            }
+                        }
+                        .foregroundColor(.white)
+                        .padding().background(Color(red: 0.16, green: 0.04, blue: 0.03).opacity(0.95))
+                        .cornerRadius(16).padding()
+                    }
                 }
+                .frame(width: isLandscape ? longSide : shortSide,
+                       height: isLandscape ? shortSide : longSide)
+                .rotationEffect(.degrees(surfaceAngle))
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onChange(of: geo.size) { _ in showControls() }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
         }
+        .ignoresSafeArea()
         .statusBarHidden(true)
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .onAppear {
+            OrientationLock.shared.setPortraitLocked(true)
+            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+            applyDeviceOrientation(UIDevice.current.orientation)
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             try? AVAudioSession.sharedInstance().setActive(true)
             ctl.start(url: url, fallback: live ? m3u8Fallback : nil)
@@ -455,6 +449,12 @@ struct VLCPlayerView: View {
         .onDisappear {
             hideWork?.cancel()
             ctl.stop()
+            UIDevice.current.endGeneratingDeviceOrientationNotifications()
+            OrientationLock.shared.setPortraitLocked(false)
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIDevice.orientationDidChangeNotification)) { _ in
+            applyDeviceOrientation(UIDevice.current.orientation)
         }
         .onChange(of: ctl.playing) { _ in scheduleHide() }
     }
@@ -468,6 +468,9 @@ struct VLCPlayerView: View {
             HStack(spacing: 14) {
                 Button("› رجوع") { dismiss() }
                 Text(title).lineLimit(1).bold()
+                Text(badgeText).font(.footnote).foregroundColor(.yellow)
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .background(Color.black.opacity(0.65)).cornerRadius(10)
                 Spacer()
                 if let onSwitchToAV {
                     Button("مشغل آبل") { onSwitchToAV() }
@@ -478,8 +481,8 @@ struct VLCPlayerView: View {
                     showControls()
                 }
             }
-            .padding(.horizontal, 20)
-            .padding(.top, landscape ? 14 : 22)
+            .padding(.horizontal, landscape ? 52 : 20)
+            .padding(.top, landscape ? 14 : 54)
             .padding(.bottom, landscape ? 6 : 10)
             .background(LinearGradient(colors: [.black.opacity(0.75), .clear],
                                        startPoint: .top, endPoint: .bottom))
@@ -535,9 +538,9 @@ struct VLCPlayerView: View {
                 Text(live && ctl.duration <= 0 ? "مباشر" : fmt(ctl.duration))
                     .font(.caption.monospacedDigit())
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, landscape ? 52 : 16)
             .padding(.top, landscape ? 4 : 8)
-            .padding(.bottom, landscape ? 14 : 24)
+            .padding(.bottom, landscape ? 14 : 34)
             .background(LinearGradient(colors: [.clear, .black.opacity(0.8)],
                                        startPoint: .top, endPoint: .bottom))
         }
@@ -556,12 +559,13 @@ struct VLCPlayerView: View {
 // or an unsupported HEVC profile in the TS segments; we cannot inspect the
 // provider's segments without his credentials, so detection is runtime).
 //
-// Routing:
-//   live  -> AVPlayer on .m3u8; on failure/no-video-track/audio-only
-//            detection, automatic switch to VLC on raw .ts.
+// Routing (v9):
+//   live  -> VLC directly on raw .ts. Apple player removed from live
+//            entirely (does not play safo's channels; manual switch
+//            every time was the complaint).
 //   mp4/m4v/mov/m3u8 VOD -> AVPlayer; on failure (e.g. AC3/DTS), VLC.
 //   other containers -> VLC directly.
-// Manual switch buttons both ways in case detection misses a case.
+// Manual switch buttons remain for VOD only.
 
 struct AVPlayerScreen: UIViewControllerRepresentable {
     let url: URL
@@ -742,11 +746,12 @@ struct PlayerView: View {
     @State private var autoSwitched = false
     @State private var switchReason = ""
 
-    /// URL AVPlayer can attempt, or nil if the container is VLC-only.
+    /// URL AVPlayer can attempt, or nil if VLC-only. Live channels are
+    /// ALWAYS VLC (v9, safo's call: Apple player does not play his live
+    /// channels and he had to switch manually every time). AVPlayer
+    /// remains first choice only for VOD containers it can decode.
     private var appleURL: URL? {
-        if live {
-            return PlayerView.replacingExtension(of: url, with: "m3u8")
-        }
+        if live { return nil }
         let ext = url.pathExtension.lowercased()
         return ["mp4", "m4v", "mov", "m3u8"].contains(ext) ? url : nil
     }
@@ -756,7 +761,7 @@ struct PlayerView: View {
         self.title = title
         self.live = live
         let ext = url.pathExtension.lowercased()
-        let appleFirst = live || ["mp4", "m4v", "mov", "m3u8"].contains(ext)
+        let appleFirst = !live && ["mp4", "m4v", "mov", "m3u8"].contains(ext)
         _engine = State(initialValue: appleFirst ? .apple : .vlc)
     }
 
@@ -791,20 +796,9 @@ struct PlayerView: View {
             } else {
                 VLCPlayerView(
                     onSwitchToAV: appleURL == nil ? nil : { engine = .apple },
+                    badgeText: autoSwitched ? "المشغل: VLC — \(switchReason)" : "المشغل: VLC",
                     url: live ? (PlayerView.replacingExtension(of: url, with: "ts") ?? url) : url,
                     title: title, live: live)
-                if true {
-                    VStack {
-                        Text(autoSwitched ? "المشغل: VLC — \(switchReason)" : "المشغل: VLC")
-                            .font(.footnote).foregroundColor(.yellow)
-                            .padding(.horizontal, 12).padding(.vertical, 6)
-                            .background(Color.black.opacity(0.65))
-                            .cornerRadius(10)
-                            .padding(.top, 54)
-                        Spacer()
-                    }
-                    .allowsHitTesting(false)
-                }
             }
         }
         .statusBarHidden(true)

@@ -48,55 +48,101 @@ struct Bg: View {
     }
 }
 
-/// Glossy honey band + drips for the top frame of a card.
-/// Positions are fractions of the card width so it adapts to
-/// portrait/landscape and any card size.
+/// Realistic honey flowing over a card's top frame (v9, approved
+/// mockup): a glossy pool along the top border with a few elegant
+/// drips of varying lengths. Drawn as one smooth path so the honey
+/// reads as a single liquid mass, not separate capsules. Drip
+/// positions vary per card via `seed` (title hash) like the mockup.
 struct HoneyDrips: View {
-    // (x fraction, drip length, drip width); longer near the sides,
-    // shorter in the middle where the title sits.
-    private let drips: [(CGFloat, CGFloat, CGFloat)] = [
-        (0.03, 30, 10), (0.10, 18, 8), (0.20, 24, 9), (0.34, 13, 7),
-        (0.50, 17, 8), (0.65, 12, 7), (0.78, 22, 9), (0.90, 16, 8),
-        (0.97, 32, 10)
-    ]
+    var seed: Int = 0
+
     private var honey: LinearGradient {
-        LinearGradient(colors: [Color(red: 1, green: 0.85, blue: 0.42),
-                                Color(red: 0.95, green: 0.65, blue: 0.12),
-                                Color(red: 0.82, green: 0.50, blue: 0.05)],
+        LinearGradient(colors: [Color(red: 1, green: 0.88, blue: 0.50),
+                                Color(red: 0.98, green: 0.72, blue: 0.16),
+                                Color(red: 0.88, green: 0.55, blue: 0.06),
+                                Color(red: 0.72, green: 0.42, blue: 0.03)],
                        startPoint: .top, endPoint: .bottom)
     }
+
+    // Deterministic pseudo-random from seed + index (stable per card).
+    private func rnd(_ i: Int) -> CGFloat {
+        var x = UInt64(bitPattern: Int64(seed &* 2654435761 &+ i &* 40503 &+ 12345))
+        x ^= x >> 13; x &*= 0x5bd1e995; x ^= x >> 15
+        return CGFloat(x % 1000) / 1000
+    }
+
     var body: some View {
         GeometryReader { geo in
+            let w = geo.size.width
+            // 4 drips: (x fraction, length, half-width), varied by seed.
+            let base: [CGFloat] = [0.16, 0.42, 0.66, 0.88]
+            let drips: [(CGFloat, CGFloat, CGFloat)] = base.enumerated().map { i, bx in
+                (bx + (rnd(i) - 0.5) * 0.10,
+                 16 + rnd(i + 10) * 22,
+                 7 + rnd(i + 20) * 5)
+            }
             ZStack(alignment: .topLeading) {
-                // Honey band along the top border.
-                Rectangle().fill(honey)
-                    .frame(width: geo.size.width, height: 6)
-                // Gloss line on the band.
-                Rectangle().fill(Color.white.opacity(0.35))
-                    .frame(width: geo.size.width, height: 2)
-                    .offset(y: 1)
+                HoneyPath(drips: drips).fill(honey)
+                // Gloss: bright specular streak along the pool top.
+                HoneyPath(drips: drips)
+                    .stroke(Color.white.opacity(0.55), lineWidth: 1.6)
+                    .offset(y: 1.2)
+                    .mask(LinearGradient(colors: [.white, .clear],
+                                         startPoint: .top, endPoint: .bottom)
+                        .frame(height: 16))
+                // Droplet bulbs + gloss dots at drip tips.
                 ForEach(Array(drips.enumerated()), id: \.offset) { _, d in
-                    ZStack(alignment: .top) {
-                        Capsule().fill(honey)
-                            .frame(width: d.2, height: d.1)
-                        // Droplet bulb at the tip.
-                        Circle().fill(honey)
-                            .frame(width: d.2 + 3, height: d.2 + 3)
-                            .offset(y: d.1 - (d.2 + 3) / 2)
-                        // Gloss highlight down the drip.
-                        Capsule().fill(Color.white.opacity(0.45))
-                            .frame(width: 2.5, height: max(d.1 - 6, 4))
-                            .offset(x: -d.2 / 4, y: 3)
-                    }
-                    .frame(width: d.2 + 3, height: d.1 + 6, alignment: .top)
-                    .offset(x: geo.size.width * d.0 - (d.2 + 3) / 2, y: 3)
+                    Circle().fill(honey)
+                        .frame(width: d.2 * 1.7, height: d.2 * 1.7)
+                        .position(x: w * d.0, y: 9 + d.1)
+                    Circle().fill(Color.white.opacity(0.65))
+                        .frame(width: 3, height: 3)
+                        .position(x: w * d.0 - d.2 * 0.35, y: 6 + d.1)
                 }
             }
         }
-        .frame(height: 42)
-        .opacity(0.95)
+        .frame(height: 52)
+        .opacity(0.97)
     }
 }
+
+/// One liquid shape: pool band across the top, bottom edge dipping
+/// into smooth drip tongues at the given positions.
+struct HoneyPath: Shape {
+    var drips: [(CGFloat, CGFloat, CGFloat)] // (x fraction, length, half-width)
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let pool: CGFloat = 9 // pool thickness at the border
+        var p = Path()
+        p.move(to: CGPoint(x: 0, y: 0))
+        p.addLine(to: CGPoint(x: w, y: 0))
+        p.addLine(to: CGPoint(x: w, y: pool))
+        // Walk right-to-left along the pool's bottom edge, bulging
+        // down into a rounded tongue at each drip.
+        let sorted = drips.sorted { $0.0 > $1.0 }
+        var cursor = w
+        for d in sorted {
+            let cx = w * d.0, len = d.1, hw = d.2
+            let right = cx + hw * 1.9, left = cx - hw * 1.9
+            p.addCurve(to: CGPoint(x: right, y: pool),
+                       control1: CGPoint(x: cursor - (cursor - right) * 0.4, y: pool + 2.5),
+                       control2: CGPoint(x: right + hw, y: pool + 1))
+            p.addCurve(to: CGPoint(x: cx, y: pool + len),
+                       control1: CGPoint(x: cx + hw, y: pool + len * 0.45),
+                       control2: CGPoint(x: cx + hw * 0.85, y: pool + len * 0.9))
+            p.addCurve(to: CGPoint(x: left, y: pool),
+                       control1: CGPoint(x: cx - hw * 0.85, y: pool + len * 0.9),
+                       control2: CGPoint(x: cx - hw, y: pool + len * 0.45))
+            cursor = left
+        }
+        p.addCurve(to: CGPoint(x: 0, y: pool),
+                   control1: CGPoint(x: cursor * 0.6, y: pool + 2.5),
+                   control2: CGPoint(x: cursor * 0.3, y: pool + 1))
+        p.closeSubpath()
+        return p
+    }
+}
+
 
 struct GlassCard: View {
     var icon: String; var title: String; var en: String = ""
@@ -132,7 +178,7 @@ struct GlassCard: View {
             // lengths hanging down, longest near the sides so text
             // and icons stay clear. Overlay only: no layout shift,
             // hit testing untouched.
-            HoneyDrips().allowsHitTesting(false)
+            HoneyDrips(seed: title.hashValue).allowsHitTesting(false)
         }
         .clipShape(RoundedRectangle(cornerRadius: 22))
         .overlay(RoundedRectangle(cornerRadius: 22).stroke(gold.opacity(0.75), lineWidth: 1))
