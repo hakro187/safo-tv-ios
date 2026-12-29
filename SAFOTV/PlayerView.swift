@@ -25,9 +25,6 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var lastTimeMs: Double = -1
     private var lastAdvanceAt = Date.distantPast
     private var stallTimer: Timer?
-    private var pendingSeek: Double?
-    private var pendingSeekDeadline = Date.distantPast
-    private var lastSeekAttemptAt = Date.distantPast
 
     override init() {
         super.init()
@@ -42,57 +39,28 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         load(url)
     }
 
-    private func load(_ url: URL, startAt: Double? = nil) {
+    private func load(_ url: URL) {
         failed = false
         buffering = true
         lastTimeMs = -1
         lastAdvanceAt = Date()
         startStallTimer()
         let media = VLCMedia(url: url)
-        var options: [String: Any] = [
+        let options: [String: Any] = [
             "http-user-agent": "IPTVSmartersPlayer",
             "network-caching": 2000
         ]
-        // Resume at the pre-rotation position from the first frame:
-        // seeking after .playing was unreliable (libVLC ignores seeks
-        // issued before the input is seekable), which restarted VOD
-        // from 0 on every rotation. start-time is honoured by libVLC
-        // at input open.
-        if let startAt, startAt > 2 {
-            options["start-time"] = startAt
-            pendingSeek = startAt
-            pendingSeekDeadline = Date().addingTimeInterval(20)
-        }
         media.addOptions(options)
         player.media = media
         player.rate = 1
         player.play()
     }
 
-    /// Rotation: libVLC vout does not recover from bounds change by
-    /// reattaching drawables (picture frozen/gone, audio continues).
-    /// Full media restart at the same position forces a fresh vout.
-    func restartPreservingPosition() {
-        guard !isStopping, player.media != nil else { return }
-        // Read the player's own clock, not the published value (which
-        // can lag a tick behind at the moment of rotation).
-        let pos = max(current, Double(player.time.intValue) / 1000)
-        let url = (triedFallback ? fallbackURL : primaryURL) ?? primaryURL
-        guard let url else { return }
-        let resumeAt = duration > 0 && pos > 2 ? pos : nil
-        // Sequence after stop: an immediate reload can be cancelled by
-        // libVLC's asynchronous stop. isStopping also suppresses the
-        // .stopped delegate fallback during the restart. Live streams
-        // rejoin at the live edge (no seekable position to preserve).
-        isStopping = true
-        player.stop()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self else { return }
-            self.isStopping = false
-            self.load(url, startAt: resumeAt)
-        }
-    }
-
+    // Rotation NEVER stops/restarts media (v8): the video surface swaps
+    // in a fresh drawable at the new bounds and libVLC reattaches its
+    // vout while playback continues. The old restartPreservingPosition
+    // path (stop + reload + resume) is deleted, not just bypassed, so
+    // no bounds change can ever restart the stream again.
     func retry() {
         if let primaryURL { triedFallback = false; load(primaryURL) }
     }
@@ -139,8 +107,6 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             case .playing:
                 self.playing = true
                 self.buffering = false
-                // pendingSeek is verified/corrected in refreshTimes;
-                // a one-shot seek here raced libVLC input readiness.
             case .paused:
                 self.playing = false
                 self.buffering = false
@@ -179,17 +145,6 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             duration = Double(len) / 1000
         }
         playing = player.isPlaying
-        if let target = pendingSeek {
-            if current >= target - 5 || Date() > pendingSeekDeadline {
-                pendingSeek = nil
-            } else if player.isPlaying, duration > 0,
-                      Date().timeIntervalSince(lastSeekAttemptAt) > 2 {
-                lastSeekAttemptAt = Date()
-                // Direct set: seek(to:) also writes `current`, which
-                // would fake success and clear the verification.
-                player.time = VLCTime(int: Int32(min(target, duration) * 1000))
-            }
-        }
         if ms > lastTimeMs + 100 || ms < lastTimeMs - 1000 {
             // Advanced, or seeked backwards: either way playback is alive.
             lastTimeMs = ms
@@ -223,9 +178,9 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 final class VideoContainerView: UIView {
     var videoView = UIView()
     weak var player: VLCMediaPlayer?
-    var onBoundsChanged: (() -> Void)?
     var aspectMode = 0 { didSet { setNeedsLayout() } } // 0 fit, 1 fill, 2 stretch
     private var appliedRatio: String?
+    private var ratioStorage: NSString?
     private var lastBoundsSize: CGSize = .zero
     private var drawableResetWork: DispatchWorkItem?
 
@@ -262,10 +217,10 @@ final class VideoContainerView: UIView {
             videoView.frame = b
             applyRatio(nil)
         }
-        // libVLC's vout keeps the drawable size from creation; on rotation
-        // the picture freezes (audio continues) unless the drawable is
-        // re-attached at the new bounds. Debounce so it fires once the
-        // rotation animation settles, not on every layout pass.
+        // On rotation, swap in a fresh drawable at the new bounds so
+        // libVLC builds a new vout sized for landscape/portrait WITHOUT
+        // stopping the media. Debounce so it fires once the rotation
+        // animation settles, not on every layout pass.
         if b.size != lastBoundsSize {
             let firstLayout = lastBoundsSize == .zero
             lastBoundsSize = b.size
@@ -283,12 +238,13 @@ final class VideoContainerView: UIView {
         let work = DispatchWorkItem { [weak self] in
             guard let self, let player = self.player, self.window != nil,
                   player.media != nil else { return }
-            // Reattaching the SAME view does not recreate libVLC's vout:
-            // picture stays frozen at the old size while audio continues
-            // (known MobileVLCKit rotation/black-screen behaviour). Swap
-            // in a FRESH drawable view and bounce pause/play so libVLC
-            // builds a new vout at the landscape bounds.
-            let wasPlaying = player.isPlaying
+            // Reattaching the SAME view does not recreate libVLC's vout.
+            // Swap in a FRESH drawable view; assigning player.drawable
+            // reattaches the vout to the new view while the input keeps
+            // playing (no stop, no reload, no position loss). The v3
+            // frozen-picture report predates the v6 rotation audit
+            // (launch-screen + orientation-interference fixes), which
+            // removed the other causes of rotation freeze.
             let fresh = UIView()
             fresh.backgroundColor = .black
             fresh.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -299,10 +255,8 @@ final class VideoContainerView: UIView {
             self.videoView = fresh
             self.setNeedsLayout(); self.layoutIfNeeded()
             player.scaleFactor = 0
-            _ = wasPlaying
-            // Fresh drawable alone was not enough on device; restart the
-            // media so libVLC builds a brand-new vout at the new bounds.
-            self.onBoundsChanged?()
+            self.appliedRatio = nil
+            self.setNeedsLayout()
         }
         drawableResetWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
@@ -313,8 +267,10 @@ final class VideoContainerView: UIView {
         guard appliedRatio != ratio else { return }
         appliedRatio = ratio
         if let ratio {
-            player?.videoAspectRatio = UnsafeMutablePointer(mutating: (ratio as NSString).utf8String)
+            ratioStorage = ratio as NSString
+            player?.videoAspectRatio = UnsafeMutablePointer(mutating: ratioStorage!.utf8String)
         } else {
+            ratioStorage = nil
             player?.videoAspectRatio = nil
         }
         player?.scaleFactor = 0
@@ -327,7 +283,6 @@ struct VideoSurface: UIViewRepresentable {
     func makeUIView(context: Context) -> VideoContainerView {
         let v = VideoContainerView()
         v.player = controller.player
-        v.onBoundsChanged = { [weak controller] in controller?.restartPreservingPosition() }
         controller.player.drawable = v.videoView
         v.aspectMode = aspectMode
         return v

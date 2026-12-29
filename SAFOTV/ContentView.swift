@@ -30,16 +30,71 @@ struct Bg: View {
         GeometryReader { geo in
             ZStack {
                 Color.black
+                // v8 background is brighter with the honeycomb reaching
+                // further down and the heart design in the center, so
+                // the overlay is much lighter than v7 (was opacity 0.8
+                // + gradient to black 0.92, which buried it). Cards and
+                // fields carry their own dark glass for readability.
                 Image("bg").resizable().scaledToFill()
                     .frame(width: geo.size.width, height: geo.size.height)
-                    .clipped().opacity(0.8)
-                LinearGradient(colors: [.black.opacity(0.05), .black.opacity(0.55), .black.opacity(0.92)],
+                    .clipped().opacity(0.96)
+                LinearGradient(colors: [.black.opacity(0.0), .black.opacity(0.16), .black.opacity(0.42)],
                                startPoint: .top, endPoint: .bottom)
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
         }
         .ignoresSafeArea()
+    }
+}
+
+/// Glossy honey band + drips for the top frame of a card.
+/// Positions are fractions of the card width so it adapts to
+/// portrait/landscape and any card size.
+struct HoneyDrips: View {
+    // (x fraction, drip length, drip width); longer near the sides,
+    // shorter in the middle where the title sits.
+    private let drips: [(CGFloat, CGFloat, CGFloat)] = [
+        (0.03, 30, 10), (0.10, 18, 8), (0.20, 24, 9), (0.34, 13, 7),
+        (0.50, 17, 8), (0.65, 12, 7), (0.78, 22, 9), (0.90, 16, 8),
+        (0.97, 32, 10)
+    ]
+    private var honey: LinearGradient {
+        LinearGradient(colors: [Color(red: 1, green: 0.85, blue: 0.42),
+                                Color(red: 0.95, green: 0.65, blue: 0.12),
+                                Color(red: 0.82, green: 0.50, blue: 0.05)],
+                       startPoint: .top, endPoint: .bottom)
+    }
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .topLeading) {
+                // Honey band along the top border.
+                Rectangle().fill(honey)
+                    .frame(width: geo.size.width, height: 6)
+                // Gloss line on the band.
+                Rectangle().fill(Color.white.opacity(0.35))
+                    .frame(width: geo.size.width, height: 2)
+                    .offset(y: 1)
+                ForEach(Array(drips.enumerated()), id: \.offset) { _, d in
+                    ZStack(alignment: .top) {
+                        Capsule().fill(honey)
+                            .frame(width: d.2, height: d.1)
+                        // Droplet bulb at the tip.
+                        Circle().fill(honey)
+                            .frame(width: d.2 + 3, height: d.2 + 3)
+                            .offset(y: d.1 - (d.2 + 3) / 2)
+                        // Gloss highlight down the drip.
+                        Capsule().fill(Color.white.opacity(0.45))
+                            .frame(width: 2.5, height: max(d.1 - 6, 4))
+                            .offset(x: -d.2 / 4, y: 3)
+                    }
+                    .frame(width: d.2 + 3, height: d.1 + 6, alignment: .top)
+                    .offset(x: geo.size.width * d.0 - (d.2 + 3) / 2, y: 3)
+                }
+            }
+        }
+        .frame(height: 42)
+        .opacity(0.95)
     }
 }
 
@@ -68,15 +123,16 @@ struct GlassCard: View {
             }
             .padding(18)
         }
-        .background(LinearGradient(colors: [Color(red: 0.08, green: 0.07, blue: 0.06).opacity(0.62),
-                                            Color.black.opacity(0.45)],
+        .background(LinearGradient(colors: [Color(red: 0.08, green: 0.07, blue: 0.06).opacity(0.68),
+                                            Color.black.opacity(0.52)],
                                    startPoint: .topLeading, endPoint: .bottomTrailing))
         .overlay(alignment: .top) {
-            // honey drip on top edge
-            Capsule().fill(LinearGradient(colors: [Color(red: 1, green: 0.81, blue: 0.37),
-                                                   Color(red: 0.84, green: 0.56, blue: 0.08).opacity(0.0)],
-                                          startPoint: .top, endPoint: .bottom))
-                .frame(width: 150, height: 14).offset(y: -2).opacity(0.85)
+            // Honey dripping around the card frame (v8): a glossy
+            // honey band along the top border with drips of varying
+            // lengths hanging down, longest near the sides so text
+            // and icons stay clear. Overlay only: no layout shift,
+            // hit testing untouched.
+            HoneyDrips().allowsHitTesting(false)
         }
         .clipShape(RoundedRectangle(cornerRadius: 22))
         .overlay(RoundedRectangle(cornerRadius: 22).stroke(gold.opacity(0.75), lineWidth: 1))
